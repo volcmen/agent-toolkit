@@ -117,6 +117,11 @@ names are at most 120 characters and projected relative paths at most 1,000.
 Oversized local configuration fails closed with exit `2`. Findings remain
 capped at 200 regardless of the number of notes scanned.
 
+`audit` is governance only. Vault hygiene (frontmatter completeness, broken
+links, stale inbox, capsule size and staleness, QMD index staleness, index coverage) is the separate read-only
+`lint [--json] [--inbox-days N] [--capsule-days N]` command, which emits warnings only, caps at
+1,000 findings, and exits `0` unless the vault is unreadable.
+
 Exit `0` means no errors (warnings may remain), exit `1` means findings contain
 errors, and exit `2` means configuration prevented the audit. The command is
 manual and absent from `SessionStart` and `Stop` hooks. It never auto-fixes,

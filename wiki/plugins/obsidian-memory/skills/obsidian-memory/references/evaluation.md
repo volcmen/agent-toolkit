@@ -50,7 +50,10 @@ or more uniquely identified cases with a query, `fast`/`semantic`/`hybrid`
 mode, `auto`/`native`/`qmd` provider, optional safe scope/count/token settings,
 safe vault-relative Markdown expectations, and an explicit degradation policy.
 Use `expected_paths` for all-required results, `any_of_paths` for one-of results,
-and `forbidden_paths` for results that must stay absent.
+and `forbidden_paths` for results that must stay absent. The optional boolean
+`expect_empty` passes only when recall returns no paths; it is accepted only
+with `fast` mode and empty `expected_paths`/`any_of_paths`, because semantic and
+hybrid modes always return nearest neighbours.
 
 Each operator-authored case ID must match the portable opaque grammar
 `[A-Za-z0-9][A-Za-z0-9._-]{0,119}` and be unique. IDs are emitted verbatim, so
@@ -70,11 +73,13 @@ Exit status is part of the operator contract:
 
 Per-case evidence contains only the case ID, pass/fixed failure reasons,
 requested and effective provider/mode, degradation, elapsed milliseconds,
-result-token estimate, stale-filter count, and returned vault-relative paths.
+result-token estimate, stale-filter count, returned vault-relative paths, and
+`first_hit_rank` (1-based position of the first expected or any-of path, `null`
+when absent; MRR and recall@k stay with `qmd bench`).
 The aggregate adds pass totals and median elapsed/token values. Reports never
 contain queries, note bodies, snippets, titles, tracebacks, or absolute fixture
 or vault paths. Fixed reasons are `missing-expected`, `missing-any-of`,
-`forbidden-returned`, `unexpected-degradation`, `token-limit-exceeded`, and
+`forbidden-returned`, `unexpected-results`, `unexpected-degradation`, `token-limit-exceeded`, and
 `recall-error`.
 
 The command reuses normal recall orchestration. It is read-only and manual: it

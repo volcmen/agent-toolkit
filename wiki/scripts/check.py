@@ -245,6 +245,7 @@ def validate_config_example() -> None:
         "max_context_tokens must be an integer from 128 to 3000",
     )
     require(isinstance(config.get("auto_commit"), bool), "auto_commit must be boolean")
+    require(isinstance(config.get("auto_digest"), bool), "auto_digest must be boolean")
     paths = config.get("commit_paths")
     require(
         isinstance(paths, list)
@@ -1174,6 +1175,7 @@ def validate_memory_research_and_evals(
         "top",
         "max_tokens",
         "allow_degraded",
+        "expect_empty",
     }
     recall_ids: set[str] = set()
     configured_roots = load_json("plugins/obsidian-memory/config.example.json").get(
@@ -1237,6 +1239,19 @@ def validate_memory_research_and_evals(
         require(
             isinstance(case.get("allow_degraded", False), bool),
             f"{label}: allow_degraded must be boolean",
+        )
+        expect_empty = case.get("expect_empty", False)
+        require(
+            isinstance(expect_empty, bool)
+            and (
+                not expect_empty
+                or (
+                    mode == "fast"
+                    and not case["expected_paths"]
+                    and not case["any_of_paths"]
+                )
+            ),
+            f"{label}: expect_empty must be boolean, fast mode, with no expected paths",
         )
         for field in ("expected_paths", "any_of_paths", "forbidden_paths"):
             paths = case.get(field)

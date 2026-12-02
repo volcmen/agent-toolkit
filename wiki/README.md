@@ -69,6 +69,14 @@ from age alone. Once the lock is confirmed abandoned, preserve a backup before
 removing it, then retry the commit. The hook does not remove Git-owned locks
 automatically.
 
+Session digests are off by default. `digest --session PATH|--recent [N]` prints a
+deterministic, allow-list outline of a Claude Code or Codex transcript, and
+`--write` stores it create-once under `projects/<project>/journal/auto/`.
+Setting `"auto_digest": true` in the local configuration makes `SessionStart`
+spawn a detached, model-free catch-up that digests up to three finished
+sessions of the current project; the hook itself only spawns. Digests are
+excluded from recall unless `recall --include-digests` is passed.
+
 Start new Claude Code and Codex threads after installation.
 
 For an existing local configuration, refresh only the project-owned guidance

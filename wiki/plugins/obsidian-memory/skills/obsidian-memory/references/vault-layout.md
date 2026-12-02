@@ -24,6 +24,15 @@ Resolve the vault root from `~/.config/obsidian-memory/config.json`.
 - `projects/<project>/designs/`: design documents.
 - `projects/<project>/tasks/TODO.md`: project task tracker.
 - `projects/<project>/journal/YYYY-MM-DD.md`: project-specific handoff log.
+  Checkpoint entries use six fields: Request, Investigated, Learned,
+  Completed, Next steps, Notes. Include known progress in at least one field,
+  never invent progress to fill the rest, and skip the entry when nothing
+  durable happened. Each fact stands alone (no pronouns; name files,
+  functions, and values) and is recorded once.
+- `projects/<project>/journal/auto/`: unreviewed session digests
+  (`type: session-digest`), written create-once by `digest`. They are raw
+  material for a six-field journal checkpoint, not memory to cite, and recall
+  excludes them unless `--include-digests` is passed. Never edit them in place.
 
 ## Minimum frontmatter
 
@@ -40,6 +49,24 @@ tags: []
 ```
 
 Choose a meaningful `type`. Preserve additional fields already used by an existing note.
+
+`obsidian_memory.py lint` reports notes that lack the required keys:
+
+- Every note needs a `type` and a date: `created`, or `date` in its place
+  (decisions commonly use `date`).
+- `status` is also required when `type` is `project`, `decision`, `ddr`,
+  `design`, `concept`, `entity`, `source`, `question`, `comparison`, or
+  `domain`. Other types (`journal`, `daily`, `meta`, `hot`, and so on) need no
+  `status`.
+- A YAML `null` or `~` value counts as absent. The root `CLAUDE.md` and
+  `*.excalidraw.md` drawings are exempt.
+
+Lint also flags unresolved `[[wikilinks]]`, `inbox/` notes older than
+`--inbox-days` (default 14), an empty or over-cap `wiki/hot.md` capsule, a project capsule
+older than its newest `journal/` entry or a `wiki/hot.md` older than
+`--capsule-days` (default 30), a missing or lagging QMD refresh stamp, and
+wiki pages or project folders missing from `wiki/index.md` or
+`projects/_index.md`. It is read-only and separate from `audit`.
 
 ## Decisions
 

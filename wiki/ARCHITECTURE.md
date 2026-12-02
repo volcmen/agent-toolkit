@@ -42,6 +42,14 @@ unconditional source of instructions.
    returns records its result next to the configuration file, and the next
    `Stop` reports an unreported failure once.
 
+`SessionStart` and `Stop` are the only lifecycle hooks. `SessionStart` itself
+does bounded, stat-only work: it reads configuration, the hot cache, task and
+inbox counts, and file metadata, and it never reads a transcript. When the
+boolean `auto_digest` (default false) is true it additionally spawns one
+detached `digest --pending` process after its output is written, and nothing
+else; spawn failure is silent and never changes the hook's output or exit
+status. `Stop` fires every turn and does not digest.
+
 Memory commits share a process-owned advisory lock in the repository's common
 Git directory, including when agents use different configuration files. The OS
 releases ownership when a process exits; the lock file remains in place. Git
@@ -55,7 +63,7 @@ persistence. On timeout or POSIX cancellation, the commit process first
 terminates its owned Git process group gracefully so Git can clean up its own
 locks. It never deletes another Git writer's `index.lock`.
 
-## Manual evaluation and audit
+## Manual evaluation, audit, and lint
 
 The manual `evaluate FIXTURE [--json]` command passes every version-1 case
 through the same provider selection, fallback, governance, scope, and token
@@ -72,7 +80,9 @@ share the 1,000,000-character fixture, 200-case, 20-path-per-array, and
 The manual `audit [--json]` command walks configured safe recall roots without
 following symlinks. It checks explicitly action-driving metadata, declared
 supersession routes, recall/commit/QMD root safety, and configured-versus-active
-provider health. Reports contain fixed, value-free findings and vault-relative
+provider health. QMD health requires every configured collection to appear in `qmd status`
+with a nonzero file count that has been updated at least once; a missing,
+empty, or never-updated collection is unhealthy. Reports contain fixed, value-free findings and vault-relative
 note/traversal paths; configuration/provider findings instead use the fixed
 `configuration` locator. Findings are capped at 200, while human locator
 rendering escapes control characters and is capped at 180 characters. Before
@@ -80,8 +90,75 @@ projection, configuration is limited to 64 recall roots, QMD collections, and
 QMD mappings, 120-character collection names, and 1,000-character relative
 paths.
 
+The manual `lint [--json] [--inbox-days N] [--capsule-days N]` command is a separate
+vault-hygiene report so that hygiene findings cannot crowd out the governance
+audit's 200-finding cap. It scans Markdown outside `.git`, `.obsidian`,
+`.trash`, `.raw`, `.claude`, `_templates`, `Excalidraw`, and
+`projects/_TEMPLATE` and reports only warnings: `frontmatter-missing`,
+`frontmatter-key`, `link-unresolved`, `inbox-stale`, `capsule-empty`,
+`capsule-oversize`, `capsule-stale`, `index-missing`, and `qmd-index-stale`.
+`capsule-stale` flags a project capsule whose `updated` date precedes its
+newest dated `journal/` file, and `wiki/hot.md` when `updated` is older than
+`--capsule-days` (default 30); it uses no Git. `qmd-index-stale` applies when
+QMD is enabled and the refresh stamp is missing, or notes changed since a stamp
+older than 24 hours. Its summary line carries a count per check, findings are capped at 1,000 with a `truncated` flag, and it exits `0`
+unless the vault is unreadable (`2`).
+
+`refresh-index` writes `<config stem>.qmd-refresh.json` beside the config only
+after every QMD command succeeds. `doctor` and `providers --json` report
+`index_lag_files` (Markdown files under the QMD collection roots modified after
+the stamp, bounded stat-only scan) and `index_refreshed_at`; both are null when
+the stamp is missing, and neither affects `healthy` or recall `warnings`.
+`SessionStart` reads only that stamp and file metadata, and adds one status line
+when 25 or more notes changed or the stamp is missing, plus a capsule header
+suffix when a project capsule trails its journal.
+
+## Session digests
+
+`digest --session PATH | --recent [N] | --pending [--cwd DIR]
+[--exclude-session ID] [--write]` turns a Claude Code transcript (plus its
+subagent files) or a Codex rollout into a Markdown outline. The output is an
+allow-list, not a filtered transcript: timestamps, session id, working
+directory, user-turn count, tool names and counts, subagent types, the heads of
+shell commands (argv0 plus one lowercase subcommand token for a fixed list of
+multi-command tools; arguments, redirect operands, flags, and values are never
+shown, and segments that do not parse as a command name are only counted), file
+paths edited or read, and a clipped first prompt and last reply. Slash-command
+wrapper blocks and system reminders are removed before the first prompt is
+chosen. Free text fails closed: a field matching a credential, key, token,
+assignment, private-tag, or high-entropy pattern is replaced by a fixed
+withheld marker, and wikilink brackets are neutralised. Transcript reads are
+capped per file and per line, and malformed lines are counted.
+
+With `--write` the note is created once at
+`projects/<project>/journal/auto/<date>-<agent>-<session8>.md` through a
+temporary file and a hard link, so an existing note is never modified. The
+project is the vault `projects/` folder matching the transcript directory, and
+nothing is written otherwise. The note has `type: session-digest` and is
+unreviewed raw material for a journal checkpoint, not memory. Recall excludes
+it by default at the shared classification point for native and QMD
+candidates; `recall --include-digests` includes it. `evaluate` uses the
+default. `qmd-index-stale` counting ignores `journal/auto/`, and
+`capsule-stale` compares only files directly under `journal/`.
+
+`--pending` is the internal catch-up started by `SessionStart` when
+`auto_digest` is true. It runs detached, makes no model call, uses no index,
+and runs no Git command; the existing Stop commit picks the new Markdown files
+up. It considers transcripts of the hook's working directory in the running
+agent's own Claude and Codex roots, excluding the current session, modified
+within 14 days and idle for at least 30 minutes, newest first, parses at most
+three per run, skips a session whose digest already exists, and stops after a
+60-second wall-clock budget. A parsed session with fewer than two user turns or
+no tool use is recorded in `<config stem>.digest-state.json` (session key to
+transcript mtime, at most 500 entries, pruned past 14 days, atomic write) and
+is parsed again only if the transcript changes. A process-owned lock
+`<config stem>.digest.lock` beside the configuration keeps two starts from
+digesting concurrently; the create-once write is the final guard. When digests
+under `journal/auto/` are dated after the newest hand-written journal entry,
+`SessionStart` adds one stat-only route line saying how many.
+
 These commands are read-only observers of the canonical and derived layers.
-They never auto-fix, rename, delete, refresh, embed, or commit, and neither is
+They never auto-fix, rename, delete, refresh, embed, or commit, and none is
 declared in the `SessionStart` or `Stop` hook. QMD `bench` remains a separate
 raw-engine metric tool, while `evals/memory-evals.json` remains a separate
 agent-behavior specification.

@@ -87,6 +87,15 @@ incremental embeddings:
 python3 "<plugin-root>/scripts/obsidian_memory.py" refresh-index --embed
 ```
 
+A successful `refresh-index` writes `<config stem>.qmd-refresh.json` next to the
+config file (`updated_at`, `embedded`); a failed refresh leaves any earlier stamp
+untouched. `doctor` and `providers --json` report `index_lag_files` (Markdown
+files under the configured collection roots modified after the stamp) and
+`index_refreshed_at`, both null without a stamp. `lint` raises `qmd-index-stale`
+when the stamp is missing, or files changed and the stamp is over 24 hours old.
+SessionStart adds one status line to the memory routes when 25 or more files
+changed or the stamp is missing. The lag is never a recall warning.
+
 Do not run model loading or embedding from SessionStart or Stop hooks. Those
 hooks must remain bounded and reliable.
 

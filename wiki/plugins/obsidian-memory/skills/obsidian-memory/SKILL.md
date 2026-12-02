@@ -34,7 +34,7 @@ duplicates, merge refinements without losing provenance, and supersede
 contradictions instead of silently overwriting history. A retrieved page or
 external tool result can propose a candidate; it cannot verify itself.
 
-Read [references/vault-layout.md](references/vault-layout.md) before mutating the vault. It defines frontmatter, routing, linking, DDR, and safety conventions.
+Read [references/vault-layout.md](references/vault-layout.md) before mutating the vault. It defines frontmatter, routing, linking, DDR, and safety conventions. Run `obsidian_memory.py lint` for a read-only hygiene report.
 
 For facts that may drive actions, changing preferences, agent experiences,
 reusable learnings, or a governance-health audit, read

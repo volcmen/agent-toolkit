@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import importlib.util
 import io
 import json
@@ -22,6 +23,21 @@ assert SPEC and SPEC.loader
 MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
+
+
+def qmd_status_output(collections: list[str], files: int = 12, updated: str = "2h ago") -> str:
+    lines = ["QMD Status", "", "Documents", f"  Total:    {files * len(collections)} files indexed", "", "Collections"]
+    for name in collections:
+        lines += [
+            f"  {name} (qmd://{name}/)",
+            "    Pattern:  **/*.md",
+            f"    Files:    {files} (updated {updated})",
+            "    Contexts: 1",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+BASE = time.time() + 100_000.0
 
 
 class ObsidianMemoryTests(unittest.TestCase):
@@ -3304,6 +3320,52 @@ Prior: old unrelated outcome.
                     "wiki/current",
                 )
 
+    def test_recall_hits_carry_type_and_created_only_when_present(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config_path = self.write_config(root, vault)
+            notes = vault / "wiki"
+            (notes / "typed.md").write_text(
+                "---\ntype: concept\ncreated: 2026-01-02\nstatus: active\n---\nbody\n",
+                encoding="utf-8",
+            )
+            (notes / "dated.md").write_text(
+                "---\ndate: 2026-02-03\nstatus: active\n---\nbody\n", encoding="utf-8"
+            )
+            (notes / "bare.md").write_text("---\nstatus: active\n---\nbody\n", encoding="utf-8")
+            (notes / "new.md").write_text(
+                "---\ntype: decision\ncreated: 2026-03-04\nstatus: active\n---\nnew\n",
+                encoding="utf-8",
+            )
+            (notes / "old.md").write_text(
+                "---\nstatus: superseded\nsuperseded_by: wiki/new.md\n---\nold\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}):
+                config, _ = MODULE.load_config()
+            rows = [{"path": f"wiki/{name}.md"} for name in ("typed", "dated", "bare", "old")]
+            hits, _ = MODULE.compact_recall_results(
+                config, rows, limit=10, max_tokens=900, include_stale=False
+            )
+            memory = {hit["path"]: hit["memory"] for hit in hits}
+            self.assertEqual(memory["wiki/typed.md"]["type"], "concept")
+            self.assertEqual(memory["wiki/typed.md"]["created"], "2026-01-02")
+            self.assertEqual(memory["wiki/dated.md"]["created"], "2026-02-03")
+            self.assertNotIn("type", memory["wiki/dated.md"])
+            self.assertNotIn("created", memory["wiki/bare.md"])
+            self.assertNotIn("type", memory["wiki/bare.md"])
+            self.assertEqual(memory["wiki/new.md"]["type"], "decision")
+            self.assertEqual(memory["wiki/new.md"]["created"], "2026-03-04")
+            tight, _ = MODULE.compact_recall_results(
+                config, rows, limit=10, max_tokens=60, include_stale=False
+            )
+            self.assertLessEqual(
+                MODULE.estimated_tokens(json.dumps(tight, ensure_ascii=False, separators=(",", ":"))),
+                60,
+            )
+            self.assertTrue(all(hit.get("truncated") or "path" in hit for hit in tight))
+
     def test_fast_provider_filters_weak_partial_matches(self) -> None:
         candidates = [
             {
@@ -3969,6 +4031,111 @@ Prior: old unrelated outcome.
                 include_stale=False,
             )
             self.assertEqual(looped, [])
+
+    def write_list_successor_vault(self, root: Path) -> tuple[Path, dict]:
+        vault = self.make_vault(root)
+        (vault / "wiki" / "old.md").write_text(
+            "---\nstatus: superseded\nsuperseded_by:\n"
+            '  - "[[wiki/gone]]"\n  - "[[wiki/mid]]"\n  - "[[wiki/cur-b]]"\n---\n',
+            encoding="utf-8",
+        )
+        (vault / "wiki" / "mid.md").write_text(
+            "---\nstatus: superseded\nsuperseded_by:\n"
+            '  - "[[wiki/cur-a]]"\n---\n',
+            encoding="utf-8",
+        )
+        for name in ("cur-a", "cur-b"):
+            (vault / "wiki" / f"{name}.md").write_text(
+                f"---\nstatus: accepted\n---\n\n# {name}\ncurrent\n",
+                encoding="utf-8",
+            )
+        config_path = self.write_config(root, vault)
+        with mock.patch.dict(
+            os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}
+        ):
+            config, _ = MODULE.load_config()
+        return vault, config
+
+    def test_list_valued_superseded_by_parses_and_follows_first_current(self) -> None:
+        """Catches list successors being dropped or only the first entry tried."""
+        with tempfile.TemporaryDirectory() as temp:
+            vault, config = self.write_list_successor_vault(Path(temp))
+            metadata = MODULE.parse_frontmatter(vault / "wiki" / "old.md")
+            self.assertEqual(
+                MODULE.supersession_references(metadata),
+                ["[[wiki/gone]]", "[[wiki/mid]]", "[[wiki/cur-b]]"],
+            )
+            result = MODULE.follow_supersession_chain(
+                config,
+                source_path=vault / "wiki" / "old.md",
+                source_relative="wiki/old.md",
+                metadata=metadata,
+                allowed_roots=["wiki"],
+            )
+            self.assertIsNone(result.issue)
+            self.assertEqual(result.vault_relative, "wiki/cur-a.md")
+
+            hits, _ = MODULE.compact_recall_results(
+                config,
+                [{"path": "wiki/old.md", "snippet": "decision"}],
+                limit=5,
+                max_tokens=900,
+                include_stale=False,
+            )
+            self.assertEqual([hit["path"] for hit in hits], ["wiki/cur-a.md"])
+
+    def test_list_valued_superseded_by_reports_first_failure_when_none_route(
+        self,
+    ) -> None:
+        """Catches a list with no routable successor being treated as routed."""
+        with tempfile.TemporaryDirectory() as temp:
+            vault, config = self.write_list_successor_vault(Path(temp))
+            (vault / "wiki" / "old.md").write_text(
+                "---\nstatus: superseded\nsuperseded_by:\n"
+                '  - "[[wiki/gone]]"\n  - "[[wiki/gone-too]]"\n---\n',
+                encoding="utf-8",
+            )
+            result = MODULE.follow_supersession_chain(
+                config,
+                source_path=vault / "wiki" / "old.md",
+                source_relative="wiki/old.md",
+                metadata=MODULE.parse_frontmatter(vault / "wiki" / "old.md"),
+                allowed_roots=["wiki"],
+            )
+            self.assertEqual(result.issue, "missing")
+
+    def test_audit_accepts_list_valued_superseded_by(self) -> None:
+        """Catches audit flagging list successors as missing or absent."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config = self.write_list_successor_vault(root)
+            (vault / "wiki" / "bad.md").write_text(
+                "---\nstatus: superseded\nsuperseded_by:\n"
+                '  - "[[wiki/gone]]"\n---\n',
+                encoding="utf-8",
+            )
+            report = MODULE.audit_vault(config)
+        codes = {(item["path"], item["code"]) for item in report["findings"]}
+        self.assertNotIn(("wiki/old.md", "stale-without-successor"), codes)
+        self.assertNotIn(("wiki/old.md", "supersession-missing"), codes)
+        self.assertIn(("wiki/bad.md", "supersession-missing"), codes)
+
+    def test_rejected_supersession_paths_cover_every_list_successor(self) -> None:
+        """Catches provider-alias taint following only one list successor."""
+        with tempfile.TemporaryDirectory() as temp:
+            vault, config = self.write_list_successor_vault(Path(temp))
+            rejected: set[str] = set()
+            MODULE.extend_rejected_supersession_paths(
+                config,
+                source_path=vault / "wiki" / "old.md",
+                source_relative="wiki/old.md",
+                allowed_roots=["wiki"],
+                rejected_paths=rejected,
+            )
+        self.assertEqual(
+            rejected,
+            {"wiki/old.md", "wiki/mid.md", "wiki/cur-a.md", "wiki/cur-b.md"},
+        )
 
     def test_supersession_chain_rejects_future_and_expired_successors(self) -> None:
         successor_metadata = {
@@ -4832,6 +4999,64 @@ Prior: old unrelated outcome.
             context = self.capsule_for(root, vault, root / "work")
             self.assertIn("│ (empty)", context)
             self.assertNotIn("Hot context", context)
+
+    def write_route_vault(self, root: Path) -> Path:
+        vault = self.make_vault(root)
+        (vault / "wiki" / "hot.md").write_text(
+            "# Hot context\n\n## Alpha release\nProject: alpha\n- alpha freeze\n",
+            encoding="utf-8",
+        )
+        for index, name in enumerate(("alpha", "beta", "gamma", "delta")):
+            folder = vault / "projects" / name
+            folder.mkdir(parents=True, exist_ok=True)
+            hot = folder / "hot.md"
+            frontmatter = "---\nupdated: 2026-11-0%d\n---\n" % (index + 1) if name != "gamma" else ""
+            hot.write_text(frontmatter + "- resume\n", encoding="utf-8")
+            os.utime(hot, (1_700_000_000 + index * 86_400,) * 2)
+        return vault
+
+    def test_an_empty_global_capsule_falls_back_to_recent_project_routes(self) -> None:
+        """Catches sessions outside a project receiving an empty capsule."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.write_route_vault(root)
+            context = self.capsule_for(root, vault, root / "work")
+        self.assertNotIn("│ (empty)", context)
+        self.assertIn("projects/delta/hot.md (updated 2026-11-04)", context)
+        self.assertIn("projects/gamma/hot.md (updated 2023-11-1", context)
+        self.assertIn("projects/beta/hot.md (updated 2026-11-02)", context)
+        self.assertNotIn("projects/alpha/hot.md", context)
+        self.assertLess(
+            context.index("projects/delta/hot.md"),
+            context.index("projects/gamma/hot.md"),
+        )
+        self.assertNotIn("alpha freeze", context)
+
+    def test_project_routes_stay_within_the_context_token_cap(self) -> None:
+        """Catches the route list escaping the configured token budget."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.write_route_vault(root)
+            config_path = self.write_config(root, vault, max_context_tokens=128)
+            with mock.patch.dict(
+                os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}
+            ):
+                config, _ = MODULE.load_config()
+                context = MODULE.bounded_context(config, str(root / "work"))
+        self.assertLessEqual(MODULE.estimated_tokens(context), 128)
+        self.assertIn("projects/delta/hot.md", context)
+
+    def test_an_existing_capsule_is_not_replaced_by_routes(self) -> None:
+        """Catches routes displacing a non-empty capsule."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.write_route_vault(root)
+            (vault / "wiki" / "hot.md").write_text(
+                "# Hot context\n\n## Now\n- shared note\n", encoding="utf-8"
+            )
+            context = self.capsule_for(root, vault, root / "work")
+        self.assertIn("shared note", context)
+        self.assertNotIn("recent project capsules", context)
 
     @unittest.skipIf(os.name == "nt", "POSIX Git signal cleanup")
     def test_timed_out_git_cleans_owned_locks_before_returning(self) -> None:
@@ -7857,7 +8082,7 @@ Prior: old unrelated outcome.
             ["qmd", "--version"], 0, stdout="qmd 2.8.3\n", stderr=""
         )
         status = subprocess.CompletedProcess(
-            ["qmd", "status"], 0, stdout="healthy\n", stderr=""
+            ["qmd", "status"], 0, stdout=qmd_status_output(["obsidian-wiki"]), stderr=""
         )
         with (
             mock.patch.object(MODULE.shutil, "which", return_value="/tmp/qmd"),
@@ -7879,10 +8104,88 @@ Prior: old unrelated outcome.
                 "modes",
                 "collections",
                 "version",
+                "index_lag_files",
+                "index_refreshed_at",
                 "healthy",
                 "status",
             },
         )
+
+    def qmd_report(self, stdout: str, collections: list[str]) -> dict[str, object]:
+        version = subprocess.CompletedProcess(
+            ["qmd", "--version"], 0, stdout="qmd 2.8.3\n", stderr=""
+        )
+        status = subprocess.CompletedProcess(
+            ["qmd", "status"], 0, stdout=stdout, stderr=""
+        )
+        with (
+            mock.patch.object(MODULE.shutil, "which", return_value="/tmp/qmd"),
+            mock.patch.object(
+                MODULE.subprocess, "run", side_effect=[version, status]
+            ),
+        ):
+            return MODULE.qmd_status(
+                {"qmd_enabled": True, "qmd_collections": collections}
+            )
+
+    def test_qmd_status_populated_index_is_healthy(self) -> None:
+        """Catches populated collections being flagged unhealthy."""
+        names = ["obsidian-wiki", "obsidian-projects"]
+        report = self.qmd_report(qmd_status_output(names), names)
+        self.assertTrue(report["healthy"])
+        self.assertNotIn("reason", report)
+
+    def test_qmd_status_empty_index_is_unhealthy(self) -> None:
+        """Catches exit code 0 masking an index with zero files."""
+        names = ["obsidian-wiki", "obsidian-projects"]
+        report = self.qmd_report(
+            qmd_status_output(names, files=0, updated="never"), names
+        )
+        self.assertFalse(report["healthy"])
+        self.assertIn("obsidian-wiki has 0 files indexed", report["reason"])
+        self.assertIn("obsidian-projects has 0 files indexed", report["reason"])
+
+    def test_qmd_status_never_updated_collection_is_unhealthy(self) -> None:
+        """Catches a collection that was never updated passing as healthy."""
+        report = self.qmd_report(
+            qmd_status_output(["obsidian-wiki"], files=5, updated="never"),
+            ["obsidian-wiki"],
+        )
+        self.assertFalse(report["healthy"])
+        self.assertEqual(
+            report["reason"], "qmd index not populated: obsidian-wiki never updated"
+        )
+
+    def test_qmd_status_missing_collection_is_unhealthy(self) -> None:
+        """Catches a configured collection absent from qmd status passing."""
+        report = self.qmd_report(
+            qmd_status_output(["obsidian-wiki"]), ["obsidian-wiki", "obsidian-daily"]
+        )
+        self.assertFalse(report["healthy"])
+        self.assertEqual(
+            report["reason"],
+            "qmd index not populated: obsidian-daily missing from qmd status",
+        )
+
+    def test_qmd_unhealthy_index_is_audit_finding(self) -> None:
+        """Catches audit and provider summaries ignoring an unpopulated index."""
+        names = ["obsidian-wiki"]
+        report = self.qmd_report(
+            qmd_status_output(names, files=0, updated="never"), names
+        )
+        with mock.patch.object(
+            MODULE, "recall_provider_status", return_value={
+                "canonical": {"name": "obsidian-markdown"},
+                "configured": "qmd",
+                "active": "qmd",
+                "providers": {"qmd": report},
+            },
+        ):
+            summary, findings = MODULE._audit_provider_summary(
+                {"recall_provider": "qmd", "qmd_enabled": True, "qmd_collections": names}
+            )
+        self.assertFalse(summary["qmd"]["healthy"])
+        self.assertIn("qmd-unhealthy", [item.code for item in findings])
 
     def test_qmd_status_reports_real_commit_suffixed_version(self) -> None:
         """Catches rejection of QMD's bounded commit-suffixed version output."""
@@ -7894,7 +8197,7 @@ Prior: old unrelated outcome.
             ["qmd", "--version"], 0, stdout="qmd 2.8.3 (facd35e)\n", stderr=""
         )
         status = subprocess.CompletedProcess(
-            ["qmd", "status"], 0, stdout="healthy\n", stderr=""
+            ["qmd", "status"], 0, stdout=qmd_status_output(["obsidian-wiki"]), stderr=""
         )
         with (
             mock.patch.object(MODULE.shutil, "which", return_value="/tmp/qmd"),
@@ -8296,7 +8599,7 @@ Prior: old unrelated outcome.
                 ["qmd", "--version"], 0, stdout="qmd 2.8.3\n", stderr=""
             )
             status = subprocess.CompletedProcess(
-                ["qmd", "status"], 0, stdout="PRIVATE RAW STATUS\n", stderr=""
+                ["qmd", "status"], 0, stdout=qmd_status_output(collections), stderr=""
             )
             with (
                 mock.patch.dict(
@@ -8945,7 +9248,7 @@ Prior: old unrelated outcome.
             "qmd_collections": ["obsidian-wiki"],
         }
         healthy = subprocess.CompletedProcess(
-            ["qmd", "status"], 0, stdout="healthy\n", stderr=""
+            ["qmd", "status"], 0, stdout=qmd_status_output(["obsidian-wiki"]), stderr=""
         )
         long_version = subprocess.CompletedProcess(
             ["qmd", "--version"],
@@ -9027,7 +9330,7 @@ Prior: old unrelated outcome.
 
         enabled = {**disabled, "qmd_enabled": True}
         healthy = subprocess.CompletedProcess(
-            ["qmd", "status"], 0, stdout="healthy\n", stderr=""
+            ["qmd", "status"], 0, stdout=qmd_status_output(["obsidian-wiki"]), stderr=""
         )
         hostile_versions = (
             subprocess.CompletedProcess(
@@ -9082,7 +9385,7 @@ Prior: old unrelated outcome.
     def test_qmd_version_decode_errors_are_safe_enabled_and_disabled(self) -> None:
         """Catches text decoding failures escaping or suppressing health checks."""
         healthy = subprocess.CompletedProcess(
-            ["qmd", "status"], 0, stdout="healthy\n", stderr=""
+            ["qmd", "status"], 0, stdout=qmd_status_output(["obsidian-wiki"]), stderr=""
         )
         for enabled in (True, False):
             with self.subTest(enabled=enabled):
@@ -9305,6 +9608,1555 @@ Prior: old unrelated outcome.
             "PRIVATE NOTE BODY",
         ):
             self.assertNotIn(secret, encoded)
+
+    def write_files(self, vault: Path, files: dict[str, str]) -> None:
+        for relative, text in files.items():
+            target = vault / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+
+    def write_lint_vault(self, root: Path, extra: dict[str, str] | None = None) -> Path:
+        vault = root / "vault"
+        front = "---\ntype: concept\nstatus: active\ncreated: 2026-01-01\n---\n"
+        self.write_files(
+            vault,
+            {
+                "CLAUDE.md": "# Rules\n",
+                "wiki/hot.md": "---\ntype: hot\ncreated: 2026-01-01\n---\n# Hot\n\nShort capsule\n",
+                "wiki/index.md": "---\ntype: meta\ncreated: 2026-01-01\n---\n[[wiki/concepts/alpha]]\n",
+                "wiki/log.md": "---\ntype: meta\ncreated: 2026-01-01\n---\n",
+                "wiki/concepts/alpha.md": front + "Body\n",
+                "projects/_index.md": "---\ntype: meta\ncreated: 2026-01-01\n---\n[[projects/alpha/README]]\n",
+                "projects/alpha/README.md": "---\ntype: project\nstatus: active\ncreated: 2026-01-01\n---\n",
+                "inbox/_index.md": "---\ntype: meta\ncreated: 2026-01-01\n---\n",
+                **(extra or {}),
+            },
+        )
+        return vault
+
+    def lint_findings(self, vault: Path, **options: int) -> list[tuple[str, str, str | None]]:
+        report = MODULE.lint_vault({"vault": vault}, **options)
+        return [(f["code"], f["path"], f.get("field")) for f in report["findings"]]
+
+    def test_lint_clean_vault_reports_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp))
+            report = MODULE.lint_vault({"vault": vault})
+        self.assertEqual(report["findings"], [])
+        self.assertTrue(report["ok"])
+        self.assertFalse(report["truncated"])
+
+    def test_lint_frontmatter_missing_exempts_only_the_root_claude_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(
+                Path(temp),
+                {"wiki/concepts/bare.md": "no block\n", "projects/alpha/CLAUDE.md": "x\n"},
+            )
+            found = self.lint_findings(vault)
+        self.assertIn(("frontmatter-missing", "wiki/concepts/bare.md", None), found)
+        self.assertIn(("frontmatter-missing", "projects/alpha/CLAUDE.md", None), found)
+        self.assertNotIn(("frontmatter-missing", "CLAUDE.md", None), found)
+        self.assertNotIn(("frontmatter-missing", "wiki/concepts/alpha.md", None), found)
+
+    def test_lint_frontmatter_keys_follow_the_per_type_requirements(self) -> None:
+        notes = {
+            "wiki/concepts/no-type.md": "---\ncreated: 2026-01-01\n---\n",
+            "wiki/concepts/no-date.md": "---\ntype: concept\nstatus: active\n---\n",
+            "wiki/concepts/no-status.md": "---\ntype: concept\ncreated: 2026-01-01\n---\n",
+            "projects/alpha/decisions/0001-x.md": "---\ntype: decision\nstatus: accepted\ndate: 2026-01-01\n---\n",
+            "projects/alpha/decisions/0002-x.md": "---\ntype: ddr\ncreated: 2026-01-01\n---\n",
+            "projects/alpha/journal/2026-01-01.md": "---\ntype: journal\ncreated: 2026-01-01\n---\n",
+            "wiki/concepts/null-type.md": "---\ntype: null\ncreated: 2026-01-01\n---\n",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp), notes)
+            keyed = {
+                (path, field)
+                for code, path, field in self.lint_findings(vault)
+                if code == "frontmatter-key"
+            }
+        self.assertEqual(
+            keyed,
+            {
+                ("wiki/concepts/no-type.md", "type"),
+                ("wiki/concepts/no-date.md", "created"),
+                ("wiki/concepts/no-status.md", "status"),
+                ("projects/alpha/decisions/0002-x.md", "status"),
+                ("wiki/concepts/null-type.md", "type"),
+            },
+        )
+
+    def test_lint_status_requirement_covers_exactly_the_documented_types(self) -> None:
+        self.assertEqual(
+            MODULE.LINT_STATUS_TYPES,
+            {
+                "project", "decision", "ddr", "design", "concept",
+                "entity", "source", "question", "comparison", "domain",
+            },
+        )
+
+    def test_lint_resolves_links_by_obsidian_rules(self) -> None:
+        body = (
+            "---\ntype: journal\ncreated: 2026-01-01\n---\n"
+            "[[wiki/concepts/alpha]] [[wiki/concepts/alpha.md]] [[alpha]] [[concepts/alpha]]\n"
+            "[[alpha|Alias]] [[alpha#Heading]] [[alpha^block]] [[Alpha]]\n"
+            "| a |\n|---|\n| [[alpha\\|Alias]] |\n"
+            "[[../concepts/alpha]] [[./sub/deep]] [[picture.png]] [[board.excalidraw]]\n"
+            "[[#local]] [[README]]\n"
+        )
+        extra = {
+            "wiki/journal/note.md": body,
+            "wiki/journal/sub/deep.md": "---\ntype: journal\ncreated: 2026-01-01\n---\n",
+            "wiki/journal/assets/picture.png": "x",
+            "wiki/diagrams/board.excalidraw.md": "x",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp), extra)
+            found = [i for i in self.lint_findings(vault) if i[0] == "link-unresolved"]
+        self.assertEqual(found, [])
+
+    def test_lint_flags_unresolved_links_once_per_target(self) -> None:
+        body = (
+            "---\ntype: journal\ncreated: 2026-01-01\n---\n"
+            "[[missing]] [[missing|again]] [[wiki/missing#h]] [[missing.png]] "
+            "[[alpha\\|x]] [[projects/alpha]]\n"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp), {"wiki/journal/note.md": body})
+            report = MODULE.lint_vault({"vault": vault})
+        details = [
+            f["detail"] for f in report["findings"]
+            if f["code"] == "link-unresolved" and f["path"] == "wiki/journal/note.md"
+        ]
+        self.assertEqual(len(details), 4)
+        self.assertTrue(any("missing.png" in d for d in details))
+        self.assertTrue(any("projects/alpha does" in d for d in details))
+
+    def test_lint_suffix_match_accepts_one_or_many_candidates(self) -> None:
+        extra = {
+            "wiki/journal/note.md": "---\ntype: journal\ncreated: 2026-01-01\n---\n[[a/dup]] [[b/dup]] [[dup]] [[x/dup]]\n",
+            "projects/p1/a/dup.md": "---\ntype: journal\ncreated: 2026-01-01\n---\n",
+            "projects/p2/b/dup.md": "---\ntype: journal\ncreated: 2026-01-01\n---\n",
+            "projects/p3/a/dup.md": "---\ntype: journal\ncreated: 2026-01-01\n---\n",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp), extra)
+            report = MODULE.lint_vault({"vault": vault})
+        unresolved = [
+            f["detail"] for f in report["findings"]
+            if f["code"] == "link-unresolved" and f["path"] == "wiki/journal/note.md"
+        ]
+        self.assertEqual(len(unresolved), 1)
+        self.assertIn("x/dup", unresolved[0])
+
+    def test_lint_ignores_links_in_code_and_template_tags(self) -> None:
+        body = (
+            "---\ntype: journal\ncreated: 2026-01-01\n---\n"
+            "`[[inline-missing]]` and ``[[double`tick]]`` here\n"
+            "```\n[[fenced-missing]]\n```\n"
+            "~~~md\n[[tilde-missing]]\n~~~\n"
+            "[[<% tp.file.title %>]] [[real-missing]]\n"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp), {"wiki/journal/note.md": body})
+            report = MODULE.lint_vault({"vault": vault})
+        details = [f["detail"] for f in report["findings"] if f["code"] == "link-unresolved"]
+        self.assertEqual(len(details), 1)
+        self.assertIn("real-missing", details[0])
+
+    def test_lint_scan_skips_hidden_template_and_raw_trees(self) -> None:
+        bare = "[[nowhere]]\n"
+        extra = {
+            f"{folder}/x.md": bare
+            for folder in (
+                ".raw", ".obsidian", ".trash", ".claude", "_templates",
+                "Excalidraw", "projects/_TEMPLATE",
+            )
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp), extra)
+            report = MODULE.lint_vault({"vault": vault})
+        self.assertEqual(report["findings"], [])
+        self.assertEqual(report["files_scanned"], 8)
+
+    def test_lint_inbox_staleness_uses_filename_date_then_mtime(self) -> None:
+        today = dt.date.today()
+        fresh = f"inbox/{today.isoformat()}-fresh.md"
+        extra = {
+            "inbox/2020-01-01-old.md": "---\ntype: fleeting\ncreated: 2020-01-01\n---\n",
+            fresh: "---\ntype: fleeting\ncreated: 2026-01-01\n---\n",
+            "inbox/undated-old.md": "---\ntype: fleeting\ncreated: 2026-01-01\n---\n",
+            "inbox/undated-new.md": "---\ntype: fleeting\ncreated: 2026-01-01\n---\n",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp), extra)
+            os.utime(vault / "inbox" / "undated-old.md", (1_600_000_000,) * 2)
+            default = {p for c, p, _ in self.lint_findings(vault) if c == "inbox-stale"}
+            wide = {p for c, p, _ in self.lint_findings(vault, inbox_days=100_000) if c == "inbox-stale"}
+            tight = {p for c, p, _ in self.lint_findings(vault, inbox_days=-1) if c == "inbox-stale"}
+        self.assertEqual(default, {"inbox/2020-01-01-old.md", "inbox/undated-old.md"})
+        self.assertEqual(wide, set())
+        self.assertNotIn("inbox/_index.md", tight)
+        self.assertIn(fresh, tight)
+
+    def test_lint_capsule_checks_use_the_outside_project_capsule(self) -> None:
+        hot = "wiki/hot.md"
+        cases = {
+            "---\ntype: hot\ncreated: 2026-01-01\n---\n# Hot\n": ["capsule-empty"],
+            "# Hot\n\n## Alpha\nProject: alpha\n- private\n": ["capsule-empty"],
+            "# Hot\n\n" + "Recent fact line\n" * 200: ["capsule-oversize"],
+            "# Hot\n\nShort capsule\n": [],
+        }
+        for text, expected in cases.items():
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as temp:
+                vault = self.write_lint_vault(Path(temp), {hot: text})
+                found = [c for c, p, _ in self.lint_findings(vault) if p == hot and c.startswith("capsule")]
+            self.assertEqual(found, expected)
+
+    def test_lint_capsule_cap_follows_the_configured_context_tokens(self) -> None:
+        text = "# Hot\n\n" + "word " * 120
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp), {"wiki/hot.md": text})
+            small = MODULE.lint_vault({"vault": vault, "max_context_tokens": 128})
+            large = MODULE.lint_vault({"vault": vault, "max_context_tokens": 3000})
+        self.assertEqual(small["counts"]["checks"]["capsule-oversize"], 1)
+        self.assertEqual(large["counts"]["checks"]["capsule-oversize"], 0)
+
+    def test_lint_index_missing_covers_wiki_pages_and_project_folders(self) -> None:
+        fm = "---\ntype: concept\nstatus: active\ncreated: 2026-01-01\n---\n"
+        extra = {
+            "wiki/concepts/orphan.md": fm,
+            "wiki/sources/skip/_index.md": fm,
+            "wiki/global/records/a/rec.md": fm,
+            "wiki/meta/lint-report-2026.md": fm,
+            "wiki/meta/dashboard.md": fm,
+            "projects/beta/README.md": "---\ntype: project\nstatus: active\ncreated: 2026-01-01\n---\n",
+            "projects/_TEMPLATE/README.md": "x",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp), extra)
+            found = {p for c, p, _ in self.lint_findings(vault) if c == "index-missing"}
+        self.assertEqual(
+            found, {"wiki/concepts/orphan.md", "wiki/meta/dashboard.md", "projects/beta"}
+        )
+
+    def test_lint_findings_are_capped_with_full_counts_and_a_truncated_flag(self) -> None:
+        extra = {
+            f"wiki/journal/n{i}.md": "---\ntype: journal\ncreated: 2026-01-01\n---\n[[gone-%d]]\n" % i
+            for i in range(5)
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp), extra)
+            with mock.patch.object(MODULE, "MAX_LINT_FINDINGS", 3):
+                report = MODULE.lint_vault({"vault": vault})
+        self.assertTrue(report["truncated"])
+        self.assertEqual(len(report["findings"]), 3)
+        self.assertEqual(report["counts"]["checks"]["link-unresolved"], 5)
+        self.assertEqual(report["counts"]["warnings"], 10)
+        self.assertGreater(MODULE.MAX_LINT_FINDINGS, MODULE.MAX_AUDIT_FINDINGS)
+
+    def test_lint_cli_is_read_only_warning_only_and_shaped_like_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.write_lint_vault(root, {"wiki/concepts/bare.md": "[[gone]]\n"})
+            config_path = self.write_config(root, vault)
+            env = {**os.environ, "OBSIDIAN_MEMORY_CONFIG": str(config_path)}
+
+            def snapshot() -> dict[str, tuple[bytes, int]]:
+                return {
+                    str(p.relative_to(vault)): (p.read_bytes(), p.stat().st_mtime_ns)
+                    for p in sorted(vault.rglob("*"))
+                    if p.is_file()
+                }
+
+            before = snapshot()
+            human = subprocess.run(
+                [sys.executable, str(SCRIPT), "lint"],
+                env=env, text=True, capture_output=True, check=False,
+            )
+            machine = subprocess.run(
+                [sys.executable, str(SCRIPT), "lint", "--json", "--inbox-days", "3"],
+                env=env, text=True, capture_output=True, check=False,
+            )
+            after = snapshot()
+            config_path.write_text(json.dumps({"vault": str(root / "absent")}), encoding="utf-8")
+            broken = subprocess.run(
+                [sys.executable, str(SCRIPT), "lint"],
+                env=env, text=True, capture_output=True, check=False,
+            )
+        self.assertEqual(before, after)
+        self.assertEqual(human.returncode, 0)
+        lines = human.stdout.splitlines()
+        self.assertTrue(lines[0].startswith("lint: ok=true files="))
+        self.assertIn("frontmatter-missing=1", lines[0])
+        self.assertIn("link-unresolved=1", lines[0])
+        self.assertIn("index-missing=1", lines[0])
+        self.assertIn("truncated=false", lines[0])
+        self.assertTrue(all(line.startswith("warning ") for line in lines[1:]))
+        self.assertEqual(machine.returncode, 0)
+        payload = json.loads(machine.stdout)
+        self.assertEqual(
+            set(payload), {"ok", "files_scanned", "counts", "truncated", "findings"}
+        )
+        self.assertEqual(set(payload["counts"]), {"errors", "warnings", "checks"})
+        self.assertEqual(set(payload["counts"]["checks"]), set(MODULE.LINT_CHECKS))
+        self.assertEqual(payload["counts"]["warnings"], len(payload["findings"]))
+        self.assertTrue(all(f["severity"] == "warning" for f in payload["findings"]))
+        self.assertEqual(broken.returncode, 2)
+        self.assertIn("configuration-error", broken.stderr)
+
+    def test_yaml_null_scalars_are_absent_frontmatter_values(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            note = Path(temp) / "n.md"
+            note.write_text(
+                "---\nsuperseded_by: null\nsupersedes: ~\nvalid_until: Null\n"
+                "empty:\nquoted: \"null\"\nword: nullable\ntags:\n  - null\n  - real\n---\n",
+                encoding="utf-8",
+            )
+            document = MODULE.parse_frontmatter_document(note)
+        self.assertNotIn("superseded_by", document)
+        self.assertNotIn("supersedes", document)
+        self.assertNotIn("valid_until", document)
+        self.assertNotIn("empty", document)
+        self.assertEqual(document["quoted"], "null")
+        self.assertEqual(document["word"], "nullable")
+        self.assertEqual(document["tags"], ["real"])
+
+    def test_audit_ignores_null_superseded_by(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config = self.write_list_successor_vault(root)
+            (vault / "wiki" / "nullish.md").write_text(
+                "---\nmemory_class: fact\nstatus: active\nsuperseded_by: null\n---\n",
+                encoding="utf-8",
+            )
+            (vault / "wiki" / "named.md").write_text(
+                "---\nstatus: superseded\nsuperseded_by: nobody\n---\n", encoding="utf-8"
+            )
+            report = MODULE.audit_vault(config)
+        codes = {(f["path"], f["code"]) for f in report["findings"]}
+        self.assertNotIn(("wiki/nullish.md", "supersession-missing"), codes)
+        self.assertIn(("wiki/named.md", "supersession-missing"), codes)
+
+
+    def qmd_lag_config(self, root: Path, vault: Path, **overrides: object) -> tuple[dict, Path]:
+        config_path = self.write_config(root, vault, qmd_enabled=True, **overrides)
+        with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}):
+            config, _ = MODULE.load_config()
+        return config, config_path
+
+    def write_stamp(self, config_path: Path, updated_at: float) -> Path:
+        stamp = MODULE.qmd_refresh_stamp_path(config_path)
+        stamp.write_text(json.dumps({"updated_at": updated_at, "embedded": False}), encoding="utf-8")
+        return stamp
+
+    def touch_note(self, vault: Path, relative: str, mtime: float) -> None:
+        target = vault / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("note\n", encoding="utf-8")
+        os.utime(target, (mtime, mtime))
+
+    def test_qmd_refresh_writes_stamp_only_after_every_command_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config_path = self.write_config(root, vault, qmd_enabled=True)
+            stamp = MODULE.qmd_refresh_stamp_path(config_path)
+            ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+            bad = subprocess.CompletedProcess(args=[], returncode=3, stdout="", stderr="boom")
+            env = {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(MODULE.shutil, "which", return_value="/opt/bin/qmd"),
+            ):
+                with mock.patch.object(MODULE.subprocess, "run", side_effect=[ok, bad]):
+                    self.assertEqual(MODULE.qmd_refresh(embed=True), 3)
+                self.assertFalse(stamp.exists())
+                before = time.time()
+                with mock.patch.object(MODULE.subprocess, "run", return_value=ok):
+                    self.assertEqual(MODULE.qmd_refresh(embed=True), 0)
+                after = time.time()
+            written = json.loads(stamp.read_text(encoding="utf-8"))
+            self.assertTrue(before <= written["updated_at"] <= after)
+            self.assertIs(written["embedded"], True)
+
+    def test_qmd_index_lag_counts_only_newer_markdown_in_collection_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config, config_path = self.qmd_lag_config(root, vault)
+            self.assertEqual(MODULE.qmd_index_lag(config), (None, None))
+            self.write_stamp(config_path, BASE)
+            self.touch_note(vault, "wiki/new.md", BASE + 1000)
+            self.touch_note(vault, "projects/alpha/new.md", BASE + 1000)
+            self.touch_note(vault, "wiki/old.md", BASE - 500)
+            self.touch_note(vault, "wiki/data.txt", BASE + 1000)
+            self.touch_note(vault, "inbox/outside.md", BASE + 1000)
+            self.touch_note(vault, "wiki/.hidden/skip.md", BASE + 1000)
+            self.assertEqual(MODULE.qmd_index_lag(config), (2, BASE))
+            config_path.with_name("config.qmd-refresh.json").write_text("{", encoding="utf-8")
+            self.assertEqual(MODULE.qmd_index_lag(config), (None, None))
+            config_path.with_name("config.qmd-refresh.json").write_text(
+                json.dumps({"updated_at": True}), encoding="utf-8"
+            )
+            self.assertEqual(MODULE.qmd_index_lag(config), (None, None))
+            self.assertEqual(MODULE.qmd_index_lag({"vault": vault}), (None, None))
+
+    def test_qmd_status_reports_index_lag_without_changing_health(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config, config_path = self.qmd_lag_config(root, vault)
+            names = config["qmd_collections"]
+            version = subprocess.CompletedProcess(["qmd"], 0, stdout="qmd 2.8.3\n", stderr="")
+            status = subprocess.CompletedProcess(
+                ["qmd"], 0, stdout=qmd_status_output(names), stderr=""
+            )
+
+            def report() -> dict:
+                with (
+                    mock.patch.object(MODULE.shutil, "which", return_value="/tmp/qmd"),
+                    mock.patch.object(MODULE.subprocess, "run", side_effect=[version, status]),
+                ):
+                    return MODULE.qmd_status(config)
+
+            missing = report()
+            self.assertIsNone(missing["index_lag_files"])
+            self.assertIsNone(missing["index_refreshed_at"])
+            self.assertTrue(missing["healthy"])
+            self.write_stamp(config_path, BASE)
+            self.touch_note(vault, "wiki/new.md", BASE + 1000)
+            stale = report()
+            self.assertEqual(stale["index_lag_files"], 1)
+            self.assertIsInstance(stale["index_refreshed_at"], str)
+            self.assertTrue(stale["healthy"])
+
+    def test_lint_qmd_index_stale_needs_missing_stamp_or_old_stamp_with_changes(self) -> None:
+        now = time.time()
+        cases = {
+            "missing": (None, False, 1),
+            "fresh-with-changes": (now - 3600, True, 0),
+            "old-without-changes": (now - 3 * 86400, False, 0),
+            "old-with-changes": (now - 3 * 86400, True, 1),
+        }
+        for label, (stamp_time, changed, expected) in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                vault = self.write_lint_vault(root)
+                config, config_path = self.qmd_lag_config(root, vault)
+                if stamp_time is not None:
+                    self.write_stamp(config_path, stamp_time)
+                    for note in vault.rglob("*.md"):
+                        os.utime(note, (stamp_time - 1000, stamp_time - 1000))
+                if changed:
+                    self.touch_note(vault, "wiki/concepts/alpha.md", now)
+                report = MODULE.lint_vault(config)
+                self.assertEqual(report["counts"]["checks"]["qmd-index-stale"], expected)
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp))
+            report = MODULE.lint_vault({"vault": vault, "qmd_enabled": False})
+        self.assertEqual(report["counts"]["checks"]["qmd-index-stale"], 0)
+
+    def test_session_start_qmd_line_only_when_stale_and_within_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config, config_path = self.qmd_lag_config(root, vault)
+            self.assertIn("- qmd index: refresh stamp missing", MODULE.bounded_context(config))
+            self.write_stamp(config_path, BASE)
+            for index in range(MODULE.QMD_LAG_SESSION_FILES - 1):
+                self.touch_note(vault, f"wiki/n{index}.md", BASE + 1000)
+            self.assertNotIn("qmd index", MODULE.bounded_context(config))
+            self.touch_note(vault, "wiki/last.md", BASE + 1000)
+            context = MODULE.bounded_context(config)
+            self.assertIn(
+                f"- qmd index: {MODULE.QMD_LAG_SESSION_FILES} notes changed since refresh on "
+                f"{dt.date.fromtimestamp(BASE).isoformat()}",
+                context,
+            )
+            self.assertLessEqual(len(context), 3000)
+            self.assertTrue(context.endswith("</obsidian-memory-context>"))
+            config["qmd_enabled"] = False
+            self.assertNotIn("qmd index", MODULE.bounded_context(config))
+
+    def capsule_vault(self, root: Path, updated: str, journal: str | None) -> Path:
+        vault = self.write_lint_vault(root)
+        files = {
+            "projects/alpha/hot.md": f"---\ntype: hot\nupdated: {updated}\n---\n# Hot\n\nAlpha capsule\n"
+        }
+        if journal:
+            files[f"projects/alpha/journal/{journal}.md"] = "---\ntype: journal\n---\n"
+        self.write_files(vault, files)
+        return vault
+
+    def test_lint_capsule_stale_for_project_and_global_capsules(self) -> None:
+        cases = {
+            ("2026-11-20", "2026-11-24"): 1,
+            ("2026-11-24", "2026-11-24"): 0,
+            ("2026-11-24", "2026-11-20"): 0,
+            ("2026-11-24", None): 0,
+            ("bogus", "2026-11-24"): 0,
+        }
+        for (updated, journal), expected in cases.items():
+            with self.subTest(updated=updated, journal=journal), tempfile.TemporaryDirectory() as temp:
+                vault = self.capsule_vault(Path(temp), updated, journal)
+                findings = [
+                    f for f in MODULE.lint_vault({"vault": vault})["findings"]
+                    if f["code"] == "capsule-stale"
+                ]
+                self.assertEqual(len(findings), expected)
+                if expected:
+                    self.assertEqual(findings[0]["path"], "projects/alpha/hot.md")
+                    self.assertIn("2026-11-20", findings[0]["detail"])
+                    self.assertIn("2026-11-24", findings[0]["detail"])
+        today = dt.date.today()
+        for age, expected in ((45, 1), (10, 0)):
+            with self.subTest(age=age), tempfile.TemporaryDirectory() as temp:
+                stamp = (today - dt.timedelta(days=age)).isoformat()
+                vault = self.write_lint_vault(
+                    Path(temp),
+                    {"wiki/hot.md": f"---\ntype: hot\nupdated: {stamp}\n---\n# Hot\n\nShort\n"},
+                )
+                default = MODULE.lint_vault({"vault": vault})["counts"]["checks"]
+                tight = MODULE.lint_vault({"vault": vault}, capsule_days=5)["counts"]["checks"]
+                self.assertEqual(default["capsule-stale"], expected)
+                self.assertEqual(tight["capsule-stale"], 1)
+
+    def test_lint_is_read_only_for_staleness_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.capsule_vault(root, "2026-11-20", "2026-11-24")
+            config, _ = self.qmd_lag_config(root, vault)
+
+            def snapshot() -> dict[str, tuple[bytes, int]]:
+                return {
+                    str(p.relative_to(root)): (p.read_bytes(), p.stat().st_mtime_ns)
+                    for p in sorted(root.rglob("*"))
+                    if p.is_file()
+                }
+
+            before = snapshot()
+            MODULE.lint_vault(config)
+            self.assertEqual(before, snapshot())
+
+    def test_active_capsule_header_names_staleness_only_when_stale(self) -> None:
+        for updated, journal, expected in (
+            ("2026-11-20", "2026-11-24", True),
+            ("2026-11-24", "2026-11-24", False),
+            ("2026-11-24", None, False),
+        ):
+            with self.subTest(updated=updated, journal=journal), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                vault = self.capsule_vault(root, updated, journal)
+                config_path = self.write_config(root, vault)
+                with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}):
+                    config, _ = MODULE.load_config()
+                context = MODULE.bounded_context(config, str(root / "alpha"))
+                self.assertIn("## Active capsule (projects/alpha/hot.md", context)
+                self.assertEqual(
+                    "; updated 2026-11-20; latest journal 2026-11-24)" in context, expected
+                )
+                outside = MODULE.bounded_context(config, str(root))
+                self.assertNotIn("latest journal", outside)
+
+    def eval_payload(self, paths: list[str], mode: str = "fast") -> dict:
+        return {
+            "provider": "native",
+            "requested_provider": "native",
+            "mode": "fast",
+            "requested_mode": mode,
+            "degraded": mode != "fast",
+            "results": [{"path": path} for path in paths],
+            "results_estimated_tokens": 10,
+            "result_token_limit": 900,
+            "filtered_stale": 0,
+            "filtered_sensitive": 0,
+        }
+
+    def eval_case(self, **overrides: object):
+        values = dict(
+            id="c", query="q", mode="fast", provider="native", scope=None, top=None,
+            max_tokens=None, expected_paths=(), any_of_paths=(), forbidden_paths=(),
+            allow_degraded=False,
+        )
+        values.update(overrides)
+        return MODULE.RecallEvalCase(**values)
+
+    def test_evaluator_expect_empty_and_first_hit_rank(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config, _ = self.qmd_lag_config(root, self.make_vault(root))
+        paths = ["wiki/a.md", "wiki/b.md", "wiki/c.md"]
+        runner = lambda *a, **k: self.eval_payload(paths)
+        empty = lambda *a, **k: self.eval_payload([])
+        cases = [
+            self.eval_case(id="ranked", expected_paths=("wiki/c.md", "wiki/b.md")),
+            self.eval_case(id="anyof", any_of_paths=("wiki/zzz.md", "wiki/a.md")),
+            self.eval_case(id="miss", expected_paths=("wiki/zzz.md",)),
+            self.eval_case(id="no-expectation"),
+            self.eval_case(id="must-be-empty", expect_empty=True),
+        ]
+        report = MODULE.evaluate_recall_cases(config, cases, recall_runner=runner)
+        by_id = {c["id"]: c for c in report["cases"]}
+        self.assertEqual(by_id["ranked"]["first_hit_rank"], 2)
+        self.assertEqual(by_id["anyof"]["first_hit_rank"], 1)
+        self.assertIsNone(by_id["miss"]["first_hit_rank"])
+        self.assertIsNone(by_id["no-expectation"]["first_hit_rank"])
+        self.assertTrue(by_id["no-expectation"]["passed"])
+        self.assertFalse(by_id["must-be-empty"]["passed"])
+        self.assertEqual(by_id["must-be-empty"]["reasons"], ["unexpected-results"])
+        again = MODULE.evaluate_recall_cases(
+            config, [self.eval_case(id="must-be-empty", expect_empty=True)], recall_runner=empty
+        )
+        self.assertTrue(again["cases"][0]["passed"])
+        self.assertIsNone(again["cases"][0]["first_hit_rank"])
+
+    def test_evaluator_fixture_validates_expect_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config, _ = self.qmd_lag_config(root, self.make_vault(root))
+
+            def load(**case: object):
+                body = {
+                    "id": "c", "query": "q", "mode": "fast", "provider": "native",
+                    "expected_paths": [], "any_of_paths": [], "forbidden_paths": [],
+                    **case,
+                }
+                fixture = root / "fixture.json"
+                fixture.write_text(
+                    json.dumps({"schema_version": 1, "cases": [body]}), encoding="utf-8"
+                )
+                return MODULE.load_recall_eval_suite(fixture, config)
+
+            self.assertTrue(load(expect_empty=True)[0].expect_empty)
+            self.assertFalse(load()[0].expect_empty)
+            for bad in (
+                {"expect_empty": "yes"},
+                {"expect_empty": True, "mode": "hybrid"},
+                {"expect_empty": True, "expected_paths": ["wiki/a.md"]},
+                {"expect_empty": True, "any_of_paths": ["wiki/a.md"]},
+            ):
+                with self.subTest(bad), self.assertRaises(MODULE.EvaluationError):
+                    load(**bad)
+
+    def test_qmd_index_lag_ignores_auto_digest_folders(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config, config_path = self.qmd_lag_config(root, vault)
+            self.write_stamp(config_path, BASE)
+            self.touch_note(vault, "projects/alpha/journal/auto/2026-03-01-claude-abcdef12.md", BASE + 1000)
+            self.touch_note(vault, "projects/alpha/journal/auto/deeper/x.md", BASE + 1000)
+            self.touch_note(vault, "projects/beta/journal/auto/2026-03-01-codex-abcdef12.md", BASE + 1000)
+            self.assertEqual(MODULE.qmd_index_lag(config)[0], 0)
+            self.touch_note(vault, "projects/alpha/journal/2026-03-01.md", BASE + 1000)
+            self.touch_note(vault, "projects/alpha/auto/kept.md", BASE + 1000)
+            self.assertEqual(MODULE.qmd_index_lag(config)[0], 2)
+
+    def test_lint_capsule_stale_ignores_the_auto_journal_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.capsule_vault(Path(temp), "2026-11-20", None)
+            self.write_files(
+                vault,
+                {
+                    "projects/alpha/journal/auto/2026-11-24-claude-abcdef12.md": (
+                        "---\ntype: session-digest\ncreated: 2026-11-24\n---\n# Digest\n"
+                    )
+                },
+            )
+            findings = MODULE.lint_vault({"vault": vault})["findings"]
+        self.assertEqual([f for f in findings if f["code"] == "capsule-stale"], [])
+        self.assertEqual(
+            [f for f in findings if f["path"].startswith("projects/alpha/journal/auto/")], []
+        )
+
+
+class DigestTests(unittest.TestCase):
+    SECRETS = {
+        "private-key": "-----BEGIN RSA PRIVATE KEY-----",
+        "aws": "key AKIAABCDEFGHIJKLMNOP here",
+        "github": "tok ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2",
+        "slack": "xoxb-1234567890-abcdefghij",
+        "openai": "sk-ant-abcdefghijklmnop1234",
+        "jwt": "eyJhbGciOiJI.eyJzdWIiOiIx.sigsigsig",
+        "auth-header": "Authorization: Basic abc",
+        "bearer": "use Bearer abcdef123456",
+        "url-credentials": "clone https://user:pw@example.com/repo",
+        "assignment": "set password=hunter2 now",
+        "env-line": "\nDATABASE_URL=postgres-thing\n",
+        "entropy": "x9Kq2LmZ8vB4nR7tY1wC5eD3fG6hJ0aS",
+        "private-tag": "keep <private>this",
+    }
+
+    def make_world(self, root: Path) -> tuple[Path, Path, Path]:
+        vault = root / "vault"
+        (vault / "projects" / "alpha" / "journal").mkdir(parents=True)
+        (vault / "wiki").mkdir()
+        config = root / "config.json"
+        config.write_text(json.dumps({"vault": str(vault), "auto_commit": False}), encoding="utf-8")
+        home = root / "home"
+        cwd = home / "code" / "alpha"
+        cwd.mkdir(parents=True)
+        return vault, config, cwd
+
+    def jsonl(self, path: Path, records: list, extra: str = "") -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = "".join(
+            (r if isinstance(r, str) else json.dumps(r)) + "\n" for r in records
+        )
+        path.write_text(text + extra, encoding="utf-8")
+        return path
+
+    def claude_records(self, cwd: Path, prompt: object = "Build the widget", reply: str = "All done") -> list:
+        base = {"cwd": str(cwd), "sessionId": "abcdef12-3456-7890", "isSidechain": False}
+        return [
+            {"type": "mode", "mode": "x"},
+            {**base, "type": "user", "timestamp": "2026-03-01T10:00:00.000Z",
+             "message": {"role": "user", "content": prompt}},
+            {**base, "type": "user", "isMeta": True, "timestamp": "2026-03-01T10:00:01.000Z",
+             "message": {"role": "user", "content": "META-PROMPT"}},
+            {**base, "type": "assistant", "timestamp": "2026-03-01T10:00:02.000Z",
+             "message": {"role": "assistant", "content": [
+                 {"type": "thinking", "thinking": "THINK-SECRET"},
+                 {"type": "tool_use", "name": "Bash", "input": {"command": "cd x && git commit -m 'MSG-ARG' --amend | tee OUT-FILE > redirect.txt"}},
+                 {"type": "tool_use", "name": "Bash", "input": {"command": "FOO=1 bun test --watch ARG-ONE"}},
+                 {"type": "tool_use", "name": "Bash", "input": {"command": "cat <<EOF\nHEREDOC-BODY | leaked\nEOF"}},
+                 {"type": "tool_use", "name": "Edit", "input": {"file_path": str(cwd / "src" / "a.py"), "old_string": "OLD-BODY", "new_string": "NEW-BODY"}},
+                 {"type": "tool_use", "name": "Write", "input": {"file_path": str(cwd.parent / "outside.txt"), "content": "WRITE-BODY"}},
+                 {"type": "tool_use", "name": "Read", "input": {"file_path": str(cwd / "README.md")}},
+                 {"type": "tool_use", "name": "Agent", "input": {"subagent_type": "Explore", "prompt": "AGENT-PROMPT"}},
+             ]}},
+            {**base, "type": "user", "timestamp": "2026-03-01T10:00:03.000Z",
+             "message": {"role": "user", "content": [
+                 {"type": "tool_result", "tool_use_id": "t", "content": "TOOL-OUTPUT"}]}},
+            {**base, "type": "assistant", "isSidechain": True, "timestamp": "2026-03-01T10:00:04.000Z",
+             "message": {"role": "assistant", "content": [{"type": "text", "text": "SIDECHAIN-REPLY"}]}},
+            {**base, "type": "api-request-blob", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "name": "Bash", "input": {"command": "blob-only run"}}]}},
+            {**base, "type": "future-type", "payload": 1},
+            "{not json",
+            {**base, "type": "assistant", "timestamp": "2026-03-01T10:05:00.000Z",
+             "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}},
+        ]
+
+    def run_digest(self, config: Path, *argv: str, cwd: Path | None = None, env: dict | None = None):
+        environment = {"OBSIDIAN_MEMORY_CONFIG": str(config), **(env or {})}
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, environment),
+            mock.patch.object(sys, "argv", ["obsidian_memory.py", "digest", *argv]),
+            mock.patch.object(MODULE.Path, "home", return_value=config.parent / "home"),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            if cwd is not None:
+                previous = Path.cwd()
+                os.chdir(cwd)
+            try:
+                code = MODULE.main()
+            finally:
+                if cwd is not None:
+                    os.chdir(previous)
+        return code, out.getvalue(), err.getvalue()
+
+    def tree(self, root: Path) -> dict[str, str]:
+        return {
+            p.relative_to(root).as_posix(): p.read_text(encoding="utf-8")
+            for p in sorted(root.rglob("*")) if p.is_file()
+        }
+
+    def test_claude_digest_keeps_only_allow_listed_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            session = self.jsonl(root / "t" / "s.jsonl", self.claude_records(cwd))
+            self.jsonl(
+                root / "t" / "s" / "subagents" / "a.jsonl",
+                [{"type": "assistant", "isSidechain": True, "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "name": "Edit", "input": {"file_path": str(cwd / "sub.py"), "new_string": "SUB-BODY"}},
+                    {"type": "tool_use", "name": "Bash", "input": {"command": "pytest -k SUB-ARG"}},
+                    {"type": "text", "text": "SUB-REPLY"}]}}],
+            )
+            code, out, err = self.run_digest(config, "--session", str(session))
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("type: session-digest", out)
+            self.assertIn("origin: transcript", out)
+            self.assertIn("agent: claude", out)
+            self.assertIn('project: "alpha"', out)
+            self.assertIn("session: abcdef12", out)
+            self.assertIn("created: 2026-03-01", out)
+            self.assertIn("verified: false", out)
+            self.assertIn("- Working directory: ~/code/alpha", out)
+            self.assertIn("- Turns: 1", out)
+            self.assertIn("- Malformed lines: 1", out)
+            self.assertIn("`src/a.py`", out)
+            self.assertIn("`sub.py`", out)
+            self.assertIn("`~/code/outside.txt`", out)
+            self.assertIn("`README.md`", out)
+            self.assertIn("- Bash: 4", out)
+            self.assertIn("- Explore: 1", out)
+            self.assertIn("> Build the widget", out)
+            self.assertIn("> All done", out)
+            for head in ("`git commit`: 1", "`tee`: 1", "`bun test`: 1", "`pytest`: 1", "`cat`: 1"):
+                self.assertIn(head, out)
+            for leaked in (
+                "MSG-ARG", "OUT-FILE", "redirect.txt", "ARG-ONE", "--watch", "SUB-ARG",
+                "HEREDOC-BODY", "leaked", "OLD-BODY", "NEW-BODY", "WRITE-BODY", "SUB-BODY",
+                "THINK-SECRET", "TOOL-OUTPUT", "SIDECHAIN-REPLY", "SUB-REPLY", "META-PROMPT",
+                "AGENT-PROMPT", "blob-only", "future-type", "`cd`", "`FOO",
+            ):
+                self.assertNotIn(leaked, out)
+
+    def test_codex_digest_reads_item_completed_records(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+
+            def item(body: dict) -> dict:
+                return {"type": "event_msg", "timestamp": "2026-04-01T09:00:00.000Z",
+                        "payload": {"type": "item_completed", "item": body}}
+
+            records = [
+                {"type": "session_meta", "timestamp": "2026-04-01T08:59:00.000Z",
+                 "payload": {"id": "01a20d3b-d2ee", "cwd": str(cwd)}},
+                {"type": "session_meta", "payload": {"id": "ffffffff-other", "cwd": "/elsewhere"}},
+                item({"type": "UserMessage", "content": [
+                    {"type": "local_image", "path": "/x/IMG"},
+                    {"type": "text", "text": "Fix the parser", "text_elements": []}]}),
+                item({"type": "Reasoning", "summary_text": ["REASON-SECRET"]}),
+                item({"type": "CommandExecution", "command": ["/bin/zsh", "-lc", "git status --short ARG"],
+                      "cwd": str(cwd), "exit_code": 0, "aggregated_output": "CMD-OUTPUT"}),
+                item({"type": "CommandExecution", "command": ["rg", "needle", "FILE-ARG"],
+                      "cwd": str(cwd), "exit_code": 1, "aggregated_output": ""}),
+                item({"type": "FileChange", "changes": {str(cwd / "lib" / "p.py"): {
+                    "type": "update", "unified_diff": "DIFF-BODY", "move_path": None}}}),
+                item({"type": "AgentMessage", "content": [{"type": "Text", "text": "interim"}]}),
+                {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "Parser fixed"}},
+                {"type": "response_item", "payload": {"type": "message", "content": "RESPONSE-ITEM"}},
+            ]
+            session = self.jsonl(root / "rollout.jsonl", records)
+            code, out, err = self.run_digest(config, "--session", str(session))
+            self.assertEqual((code, err), (0, ""))
+            for expected in (
+                "agent: codex", "session: 01a20d3b", "created: 2026-04-01", 'project: "alpha"',
+                "- Turns: 1", "`git status`: 1", "`rg`: 1", "`lib/p.py`",
+                "- CommandExecution: 2", "- FileChange: 1", "> Fix the parser", "> Parser fixed",
+            ):
+                self.assertIn(expected, out)
+            for leaked in (
+                "REASON-SECRET", "CMD-OUTPUT", "DIFF-BODY", "--short", "FILE-ARG", "needle",
+                "RESPONSE-ITEM", "interim", "ffffffff", "/elsewhere",
+            ):
+                self.assertNotIn(leaked, out)
+
+    def test_each_sensitive_class_withholds_the_free_text_field(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            for name, text in self.SECRETS.items():
+                with self.subTest(name):
+                    session = self.jsonl(
+                        root / f"{name}.jsonl",
+                        self.claude_records(cwd, prompt=f"Please {text} go", reply=f"Done {text}"),
+                    )
+                    code, out, _ = self.run_digest(config, "--session", str(session))
+                    self.assertEqual(code, 0)
+                    self.assertEqual(out.count(MODULE.DIGEST_WITHHELD), 2)
+                    self.assertNotIn(text, out)
+                    self.assertNotIn("Please", out)
+
+    def test_system_reminders_are_stripped_and_wikilinks_neutralised(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            prompt = "<system-reminder>token=abc123 REMINDER-BODY</system-reminder>See [[Secret Note]] now"
+            session = self.jsonl(
+                root / "w.jsonl", self.claude_records(cwd, prompt=prompt, reply="link [[A]] and [[B]]")
+            )
+            code, out, _ = self.run_digest(config, "--session", str(session))
+            self.assertEqual(code, 0)
+            self.assertNotIn("REMINDER-BODY", out)
+            self.assertNotIn(MODULE.DIGEST_WITHHELD, out)
+            self.assertNotIn("[[", out)
+            self.assertNotIn("]]", out)
+            self.assertIn("See [ [Secret Note] ] now", out)
+
+    def test_long_free_text_is_truncated(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            session = self.jsonl(
+                root / "l.jsonl", self.claude_records(cwd, prompt="word " * 400)
+            )
+            _, out, _ = self.run_digest(config, "--session", str(session))
+            quoted = next(l for l in out.splitlines() if l.startswith("> word"))
+            self.assertLessEqual(len(quoted), 2 + MODULE.DIGEST_TEXT_CHARS)
+
+    def test_byte_cap_and_long_lines_are_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            records = self.claude_records(cwd)
+            filler = json.dumps({"type": "api-request-blob", "x": "y" * 3000})
+            long_line = json.dumps({"type": "api-request-blob", "x": "z" * 3000})
+            session = self.jsonl(
+                root / "c.jsonl", [*records[:2], long_line, *records[2:], *([filler] * 20)]
+            )
+            with (
+                mock.patch.object(MODULE, "DIGEST_MAX_LINE_BYTES", 2000),
+                mock.patch.object(MODULE, "DIGEST_MAX_BYTES", 6000),
+            ):
+                code, out, _ = self.run_digest(config, "--session", str(session))
+            self.assertEqual(code, 0)
+            self.assertIn("Transcript truncated at 6000 bytes", out)
+            self.assertIn("Skipped oversize lines: 1", out)
+            with mock.patch.object(MODULE, "DIGEST_MAX_LINE_BYTES", 2000):
+                _, out, _ = self.run_digest(config, "--session", str(session))
+            self.assertNotIn("truncated", out)
+            self.assertIn("Skipped oversize lines:", out)
+
+    def test_unknown_format_is_rejected_without_output(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            session = self.jsonl(root / "u.jsonl", [{"type": "mode"}, "garbage"])
+            code, out, err = self.run_digest(config, "--session", str(session))
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("unrecognised", err)
+
+    def test_stdout_mode_writes_nothing_and_write_creates_once(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            (vault / "projects" / "alpha" / "journal" / "2026-03-01.md").write_text("human\n", encoding="utf-8")
+            session = self.jsonl(root / "t" / "s.jsonl", self.claude_records(cwd))
+            before = self.tree(vault)
+            self.run_digest(config, "--session", str(session))
+            self.assertEqual(self.tree(vault), before)
+
+            code, out, _ = self.run_digest(config, "--session", str(session), "--write")
+            target = vault / "projects" / "alpha" / "journal" / "auto" / "2026-03-01-claude-abcdef12.md"
+            self.assertEqual(code, 0)
+            self.assertTrue(out.startswith("written:"))
+            after = self.tree(vault)
+            self.assertEqual(set(after) - set(before), {target.relative_to(vault).as_posix()})
+            self.assertEqual({k: v for k, v in after.items() if k in before}, before)
+            self.assertIn("type: session-digest", target.read_text(encoding="utf-8"))
+            self.assertEqual(list(target.parent.glob(".*")), [])
+
+            target.write_text("edited by a human\n", encoding="utf-8")
+            code, out, _ = self.run_digest(config, "--session", str(session), "--write")
+            self.assertTrue(out.startswith("exists:"))
+            self.assertEqual(target.read_text(encoding="utf-8"), "edited by a human\n")
+
+    def test_write_skips_unknown_project(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            other = cwd.parent / "stranger"
+            other.mkdir()
+            session = self.jsonl(root / "o.jsonl", self.claude_records(other))
+            before = self.tree(vault)
+            code, out, _ = self.run_digest(config, "--session", str(session), "--write")
+            self.assertEqual(code, 0)
+            self.assertTrue(out.startswith("skipped:"))
+            self.assertEqual(self.tree(vault), before)
+            self.assertFalse((vault / "projects" / "stranger").exists())
+
+    def test_recent_stays_inside_the_running_sessions_config_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            cwd = cwd.resolve()
+            encoded = MODULE.re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
+            claude = root / "claude"
+            codex = root / "codex"
+            other = root / "other-account"
+            older = self.jsonl(
+                claude / "projects" / encoded / "11111111-aaaa.jsonl",
+                self.claude_records(cwd, prompt="OLDER-PROMPT"),
+            )
+            newer = self.jsonl(
+                claude / "projects" / encoded / "22222222-bbbb.jsonl",
+                [{**r, "sessionId": "22222222-bbbb"} if isinstance(r, dict) else r
+                 for r in self.claude_records(cwd, prompt="NEWER-PROMPT")],
+            )
+            self.jsonl(
+                other / "projects" / encoded / "99999999-zzzz.jsonl",
+                self.claude_records(cwd, prompt="OTHER-ACCOUNT"),
+            )
+            self.jsonl(
+                codex / "sessions" / "2026" / "04" / "01" / "rollout-x.jsonl",
+                [{"type": "session_meta", "payload": {"id": "33333333-cccc", "cwd": str(cwd)}},
+                 {"type": "event_msg", "payload": {"type": "item_completed", "item": {
+                     "type": "UserMessage", "content": [{"type": "text", "text": "CODEX-PROMPT"}]}}}],
+            )
+            self.jsonl(
+                codex / "sessions" / "2026" / "04" / "01" / "rollout-y.jsonl",
+                [{"type": "session_meta", "payload": {"id": "44444444-dddd", "cwd": "/not/here"}}],
+            )
+            now = time.time()
+            os.utime(older, (now - 300, now - 300))
+            os.utime(newer, (now - 100, now - 100))
+            codex_file = codex / "sessions" / "2026" / "04" / "01" / "rollout-x.jsonl"
+            os.utime(codex_file, (now - 200, now - 200))
+            env = {"CLAUDE_CONFIG_DIR": str(claude), "CODEX_HOME": str(codex)}
+            code, out, _ = self.run_digest(config, "--recent", cwd=cwd, env=env)
+            self.assertEqual(code, 0)
+            self.assertIn("NEWER-PROMPT", out)
+            self.assertNotIn("OLDER-PROMPT", out)
+            code, out, _ = self.run_digest(config, "--recent", "3", cwd=cwd, env=env)
+            for expected in ("NEWER-PROMPT", "OLDER-PROMPT", "CODEX-PROMPT"):
+                self.assertIn(expected, out)
+            for absent in ("OTHER-ACCOUNT", "44444444"):
+                self.assertNotIn(absent, out)
+            code, out, err = self.run_digest(
+                config, "--recent", cwd=cwd, env={"CLAUDE_CONFIG_DIR": str(root / "empty"), "CODEX_HOME": str(root / "empty")}
+            )
+            self.assertEqual((code, out), (1, ""))
+
+    HEAD_CASES = (
+        ("make test 2>&1 | tail -5", ["make test", "tail"], 0),
+        ("grep -vE 'a|b' x.log > out.log 2>/dev/null", ["grep"], 0),
+        ("cmd1 2> err.log; cmd2 &> all.log && cmd3 >> a.log", ["cmd1", "cmd2", "cmd3"], 0),
+        ("a |& b", ["a", "b"], 0),
+        ("cat < in.txt | wc -l", ["cat", "wc"], 0),
+        ("grep x <<< 'foo | bar; baz'", ["grep"], 0),
+        ("echo hi >out.txt 2>&1", ["echo"], 0),
+        ("2>&1 foo", ["foo"], 0),
+        ("(cd /x && git status); echo done", ["git status", "echo"], 0),
+        ("echo $(date +%s) tail", ["echo", "date"], 0),
+        ("echo `date` tail", ["echo", "date"], 0),
+        ("diff <(sort a) <(sort b)", ["diff", "sort", "sort"], 0),
+        ("FOO=1 BAR=$(x) git commit -m 'a | b; c'", ["git commit", "x"], 0),
+        ("sudo -u root env X=1 nohup timeout 5 ./scripts/run.sh --flag", ["run.sh"], 0),
+        ("time xargs -I {} rm {}", ["rm"], 0),
+        ("nohup /usr/bin/foo --bar &", ["foo"], 0),
+        ("/usr/bin/foo.log arg", [], 1),
+        ("./scripts/run.sh", ["run.sh"], 0),
+        ("python3 -m pytest -k x", ["python3"], 0),
+        ("cat <<EOF\nHEREDOC | leaked\nEOF\nls -la", ["cat", "ls"], 0),
+        ("cat <<-'EOF' > f\n\tbody; bad\n\tEOF\npwd", ["cat", "pwd"], 0),
+        ("for f in *.log; do cat $f; done", ["cat"], 0),
+        ("if grep -q x y; then echo hi; fi", ["grep", "echo"], 0),
+        ("git -C dir status && git diff --stat", ["git", "git diff"], 0),
+        ("git ./path status", ["git"], 0),
+        ("echo \"a | b; c\" | tee out", ["echo", "tee"], 0),
+        ("ls # trailing | comment", ["ls"], 0),
+        ("$((1+2)) foo", [], 1),
+        ("2 bar; -vE x; 9lives", [], 3),
+        ("./", [], 1),
+    )
+
+    def test_command_heads_are_argv0_plus_at_most_one_subcommand(self) -> None:
+        for command, heads, unparsed in self.HEAD_CASES:
+            with self.subTest(command=command):
+                self.assertEqual(MODULE.digest_command_heads(command), (heads, unparsed))
+        self.assertEqual(MODULE.digest_command_heads(["rg", "needle", "f"]), (["rg"], 0))
+        self.assertEqual(
+            MODULE.digest_command_heads(["/bin/zsh", "-lc", "git status --short | head 2>&1"]),
+            (["git status", "head"], 0),
+        )
+        self.assertEqual(MODULE.digest_command_heads(None), ([], 0))
+
+    def test_every_emitted_head_matches_the_validated_pattern(self) -> None:
+        pattern = MODULE.re.compile(r"[A-Za-z_][A-Za-z0-9_+-]*(?:\.(?:sh|py|js|ts|rb|mjs|cjs|pl))?")
+        for command, _, _ in self.HEAD_CASES:
+            for head in MODULE.digest_command_heads(command)[0]:
+                self.assertRegex(head.split(" ")[0], pattern)
+                self.assertTrue(len(head.split(" ")) <= 2)
+
+    def test_unparsed_segments_are_counted_and_never_shown(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            records = self.session_records(cwd, "aaaaaaaa-1", commands=["2 LEAK-ONE; ok.log LEAK-TWO; real"])
+            session = self.jsonl(root / "u.jsonl", records)
+            _, out, _ = self.run_digest(config, "--session", str(session))
+            self.assertIn("- Unparsed command segments: 2", out)
+            self.assertIn("`real`: 1", out)
+            for leaked in ("LEAK-ONE", "LEAK-TWO", "`2`", "ok.log"):
+                self.assertNotIn(leaked, out)
+
+    def session_records(
+        self, cwd: Path, sid: str, users: int = 2, tool: bool = True, commands: list | None = None
+    ) -> list:
+        base = {"cwd": str(cwd), "sessionId": sid, "isSidechain": False}
+        records: list = []
+        for number in range(users):
+            records.append({**base, "type": "user", "timestamp": f"2026-03-01T10:0{number}:00.000Z",
+                            "message": {"role": "user", "content": f"Prompt {number}"}})
+        if tool:
+            blocks = [{"type": "tool_use", "name": "Bash", "input": {"command": c}} for c in commands or ["ls -la"]]
+            records.append({**base, "type": "assistant", "timestamp": "2026-03-01T10:09:00.000Z",
+                            "message": {"role": "assistant", "content": blocks}})
+        return records
+
+    def test_slash_command_wrappers_never_become_the_first_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            base = {"cwd": str(cwd), "sessionId": "abcdef12-3456", "isSidechain": False}
+
+            def user(text: str, stamp: str) -> dict:
+                return {**base, "type": "user", "timestamp": stamp,
+                        "message": {"role": "user", "content": text}}
+
+            records = [
+                user("<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>", "2026-03-01T10:00:00.000Z"),
+                user("<local-command-stdout></local-command-stdout>", "2026-03-01T10:00:01.000Z"),
+                user("<local-command-caveat>Caveat: WRAP-CAVEAT</local-command-caveat>", "2026-03-01T10:00:02.000Z"),
+                user([{"type": "text", "text": "<command-name>/model</command-name><command-args>WRAP-ARG</command-args>"}], "2026-03-01T10:00:03.000Z"),
+                user("<command-name>/foo</command-name> Real request WRAP-REAL <local-command-stdout>WRAP-OUT</local-command-stdout>", "2026-03-01T10:00:04.000Z"),
+                user("Second request", "2026-03-01T10:00:05.000Z"),
+            ]
+            session = self.jsonl(root / "w.jsonl", records)
+            _, out, _ = self.run_digest(config, "--session", str(session))
+            self.assertIn("- Turns: 2", out)
+            self.assertIn("> Real request WRAP-REAL", out)
+            for leaked in ("command-name", "command-args", "WRAP-CAVEAT", "WRAP-ARG", "WRAP-OUT", "/clear", "/model"):
+                self.assertNotIn(leaked, out)
+            only = self.jsonl(root / "o.jsonl", records[:4])
+            _, out, _ = self.run_digest(config, "--session", str(only))
+            self.assertIn("- Turns: 0", out)
+            self.assertNotIn("## First prompt", out)
+
+    def config_with(self, config: Path, **values: object) -> None:
+        payload = json.loads(config.read_text(encoding="utf-8"))
+        payload.update(values)
+        config.write_text(json.dumps(payload), encoding="utf-8")
+
+    def run_session_start(self, config: Path, hook: dict, spawner: mock.Mock | None = None):
+        out = io.StringIO()
+        spawn = spawner or mock.Mock()
+        with (
+            mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config)}),
+            mock.patch.object(sys, "stdin", io.StringIO(json.dumps(hook))),
+            mock.patch.object(MODULE.Path, "home", return_value=config.parent / "home"),
+            mock.patch.object(MODULE, "spawn_pending_digest", spawn),
+            contextlib.redirect_stdout(out),
+        ):
+            code = MODULE.session_start()
+        return code, out.getvalue(), spawn
+
+    def test_session_start_spawns_the_catch_up_only_when_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            hook = {"cwd": str(cwd), "session_id": "sess-1", "transcript_path": "/x/y.jsonl"}
+            _, baseline, spawn = self.run_session_start(config, hook)
+            spawn.assert_not_called()
+            self.config_with(config, auto_digest=False)
+            _, out, spawn = self.run_session_start(config, hook)
+            spawn.assert_not_called()
+            self.assertEqual(out, baseline)
+            self.config_with(config, auto_digest=True)
+            code, out, spawn = self.run_session_start(config, hook)
+            self.assertEqual(code, 0)
+            spawn.assert_called_once_with(str(cwd), "sess-1")
+            self.assertEqual(out, baseline)
+            code, out, spawn = self.run_session_start(config, {"cwd": str(cwd), "session_id": 7})
+            spawn.assert_called_once_with(str(cwd), None)
+            failing = mock.Mock(side_effect=OSError("no fork"))
+            code, out, _ = self.run_session_start(config, hook, failing)
+            self.assertEqual(code, 0)
+            self.assertEqual(out, baseline)
+            failing.assert_called_once()
+
+    def test_spawn_arguments_are_detached_and_validated(self) -> None:
+        with mock.patch.object(MODULE, "spawn_detached") as detached:
+            MODULE.spawn_pending_digest("/work/-odd dir", "abc-123")
+            detached.assert_called_once_with(
+                ["digest", "--pending", "--cwd=/work/-odd dir", "--exclude-session=abc-123"]
+            )
+            detached.reset_mock()
+            MODULE.spawn_pending_digest("/work", "bad id;rm")
+            detached.assert_called_once_with(["digest", "--pending", "--cwd=/work"])
+        with mock.patch.object(MODULE.subprocess, "Popen") as popen:
+            MODULE.spawn_pending_digest("/work", "abc")
+        arguments, options = popen.call_args
+        self.assertEqual(arguments[0][1:], [str(MODULE.Path(MODULE.__file__).resolve()), "digest", "--pending", "--cwd=/work", "--exclude-session=abc"])
+        self.assertEqual(options["stdin"], MODULE.subprocess.DEVNULL)
+        self.assertEqual(options["stdout"], MODULE.subprocess.DEVNULL)
+        self.assertEqual(options["stderr"], MODULE.subprocess.DEVNULL)
+        self.assertIs(options["start_new_session"], True)
+
+    def test_auto_digest_is_a_validated_boolean_shown_by_doctor(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config)}):
+                self.assertIs(MODULE.load_config()[0]["auto_digest"], False)
+                self.config_with(config, auto_digest="yes")
+                with self.assertRaises(MODULE.ConfigurationError):
+                    MODULE.load_config()
+                self.config_with(config, auto_digest=True)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    MODULE.doctor(True)
+                self.assertIs(json.loads(out.getvalue())["auto_digest"], True)
+
+    def pending_world(self, root: Path):
+        vault, config, cwd = self.make_world(root)
+        claude = root / "claude"
+        codex = root / "codex"
+        return vault, config, cwd, claude, codex, {"CLAUDE_CONFIG_DIR": str(claude), "CODEX_HOME": str(codex)}
+
+    def add_session(self, claude: Path, cwd: Path, sid: str, age: float, **options) -> Path:
+        encoded = MODULE.re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
+        path = self.jsonl(
+            claude / "projects" / encoded / f"{sid}.jsonl", self.session_records(cwd, sid, **options)
+        )
+        stamp = time.time() - age
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def run_pending(self, config: Path, cwd: Path, env: dict, exclude: str | None = None):
+        argv = ["--pending", f"--cwd={cwd}"]
+        if exclude:
+            argv.append(f"--exclude-session={exclude}")
+        return self.run_digest(config, *argv, env=env)
+
+    def written(self, vault: Path) -> set[str]:
+        auto = vault / "projects" / "alpha" / "journal" / "auto"
+        return {p.name for p in auto.glob("*.md")} if auto.is_dir() else set()
+
+    def test_pending_selects_by_window_limit_and_current_session(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd, claude, codex, env = self.pending_world(root)
+            hour = 3600.0
+            self.add_session(claude, cwd, "cccccccc-current", 2 * hour)
+            self.add_session(claude, cwd, "dddddddd-active", 600)
+            self.add_session(claude, cwd, "eeeeeeee-ancient", 15 * 86400)
+            for number in range(5):
+                self.add_session(claude, cwd, f"0000000{number}-ok", (number + 1) * hour)
+            self.add_session(claude, root / "other", "ffffffff-elsewhere", 3 * hour)
+            before = self.tree(vault)
+            code, out, err = self.run_pending(config, cwd, env, exclude="cccccccc-current")
+            self.assertEqual((code, out, err), (0, "", ""))
+            self.assertEqual(
+                self.written(vault),
+                {f"2026-03-01-claude-0000000{n}.md" for n in range(3)},
+            )
+            after = self.tree(vault)
+            self.assertEqual({k: v for k, v in after.items() if k in before}, before)
+            self.assertEqual(
+                set(after) - set(before),
+                {f"projects/alpha/journal/auto/2026-03-01-claude-0000000{n}.md" for n in range(3)},
+            )
+            code, _, _ = self.run_pending(config, cwd, env, exclude="cccccccc-current")
+            self.assertEqual(len(self.written(vault)), 5)
+            code, _, _ = self.run_pending(config, cwd, env, exclude="cccccccc-current")
+            self.assertEqual(len(self.written(vault)), 5)
+            self.assertNotIn("2026-03-01-claude-cccccccc.md", self.written(vault))
+
+    def test_pending_skips_existing_digests_without_opening_the_transcript(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd, claude, codex, env = self.pending_world(root)
+            done = self.add_session(claude, cwd, "11111111-done", 3600)
+            self.add_session(claude, cwd, "22222222-new", 7200)
+            auto = vault / "projects" / "alpha" / "journal" / "auto"
+            auto.mkdir(parents=True)
+            existing = auto / "2025-01-01-claude-11111111.md"
+            existing.write_text("hand edited\n", encoding="utf-8")
+            opened: list[str] = []
+            real = MODULE.digest_transcript
+
+            def spy(path, deadline=None):
+                opened.append(Path(path).stem)
+                return real(path, deadline)
+
+            with mock.patch.object(MODULE, "digest_transcript", spy):
+                self.run_pending(config, cwd, env)
+            self.assertEqual(opened, ["22222222-new"])
+            self.assertEqual(existing.read_text(encoding="utf-8"), "hand edited\n")
+            self.assertEqual(len(self.written(vault)), 2)
+
+    def test_pending_records_trivial_sessions_and_does_not_reparse_them(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd, claude, codex, env = self.pending_world(root)
+            one_turn = self.add_session(claude, cwd, "33333333-short", 3600, users=1)
+            no_tools = self.add_session(claude, cwd, "44444444-chat", 3700, tool=False)
+            before = self.tree(vault)
+            opened: list[str] = []
+            real = MODULE.digest_transcript
+
+            def spy(path, deadline=None):
+                opened.append(Path(path).stem)
+                return real(path, deadline)
+
+            with mock.patch.object(MODULE, "digest_transcript", spy):
+                self.run_pending(config, cwd, env)
+                self.assertEqual(len(opened), 2)
+                self.assertEqual(self.tree(vault), before)
+                state = json.loads((config.parent / "config.digest-state.json").read_text(encoding="utf-8"))
+                self.assertEqual(set(state["skipped"]), {"claude-33333333", "claude-44444444"})
+                self.run_pending(config, cwd, env)
+                self.assertEqual(len(opened), 2)
+                stamp = time.time() - 3000
+                os.utime(one_turn, (stamp, stamp))
+                self.run_pending(config, cwd, env)
+                self.assertEqual(opened[2:], ["33333333-short"])
+            self.assertEqual(list(config.parent.glob(".*.tmp")), [])
+            self.assertEqual(self.tree(vault), before)
+
+    def test_digest_state_is_pruned_bounded_and_tolerates_garbage(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "config.digest-state.json"
+            now = 2_000_000_000.0
+            day = 86400.0
+            path.write_text(json.dumps({"version": 1, "skipped": {
+                "claude-old00000": now - 15 * day,
+                "claude-fresh000": now - day,
+                "claude-bool0000": True,
+                "x" * 200: now,
+            }}), encoding="utf-8")
+            self.assertEqual(MODULE.digest_state_load(path, now), {"claude-fresh000": now - day})
+            with mock.patch.object(MODULE, "DIGEST_STATE_MAX_ENTRIES", 2):
+                MODULE.digest_state_save(path, {f"claude-{n:08d}": now - n for n in range(5)})
+                saved = json.loads(path.read_text(encoding="utf-8"))["skipped"]
+                self.assertEqual(set(saved), {"claude-00000000", "claude-00000001"})
+                self.assertEqual(len(MODULE.digest_state_load(path, now)), 2)
+            self.assertEqual(list(path.parent.glob(".*")), [])
+            path.write_text("{broken", encoding="utf-8")
+            self.assertEqual(MODULE.digest_state_load(path, now), {})
+            path.write_text("x" * (MODULE.DIGEST_STATE_MAX_BYTES + 1), encoding="utf-8")
+            self.assertEqual(MODULE.digest_state_load(path, now), {})
+            self.assertEqual(MODULE.digest_state_load(path.with_name("missing.json"), now), {})
+
+    def test_pending_yields_to_a_run_holding_the_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd, claude, codex, env = self.pending_world(root)
+            self.add_session(claude, cwd, "55555555-held", 3600)
+            lock = config.parent / "config.digest.lock"
+            with MODULE.process_lock(lock, 0.0, "held"):
+                code, out, err = self.run_pending(config, cwd, env)
+                self.assertEqual((code, out, err), (0, "", ""))
+                self.assertEqual(self.written(vault), set())
+            self.run_pending(config, cwd, env)
+            self.assertEqual(len(self.written(vault)), 1)
+
+    def test_pending_stops_cleanly_when_the_wall_clock_budget_is_spent(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd, claude, codex, env = self.pending_world(root)
+            for number in range(3):
+                self.add_session(claude, cwd, f"6666666{number}-late", (number + 1) * 3600)
+            clock = [0.0]
+            real = MODULE.digest_transcript
+
+            def slow(path, deadline=None):
+                result = real(path, deadline)
+                clock[0] = 100.0
+                return result
+
+            with (
+                mock.patch.object(MODULE, "digest_now", lambda: clock[0]),
+                mock.patch.object(MODULE, "digest_transcript", slow),
+            ):
+                code, _, _ = self.run_pending(config, cwd, env)
+            self.assertEqual(code, 0)
+            self.assertEqual(self.written(vault), {"2026-03-01-claude-66666660.md"})
+            with mock.patch.object(MODULE, "DIGEST_PENDING_BUDGET_SECONDS", -1.0):
+                self.run_pending(config, cwd, env)
+            self.assertEqual(len(self.written(vault)), 1)
+
+    def test_a_parse_that_outlives_the_deadline_writes_and_records_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            session = self.jsonl(root / "s.jsonl", self.session_records(cwd, "77777777-x"))
+            with mock.patch.object(MODULE, "digest_now", lambda: 5.0):
+                with self.assertRaises(TimeoutError):
+                    MODULE.digest_transcript(session, deadline=1.0)
+                self.assertIsNotNone(MODULE.digest_transcript(session, deadline=10.0))
+
+    def test_pending_reads_only_codex_sessions_recorded_for_the_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd, claude, codex, env = self.pending_world(root)
+
+            def rollout(name: str, sid: str, where: Path, age: float) -> None:
+                def item(body: dict) -> dict:
+                    return {"type": "event_msg", "timestamp": "2026-04-01T09:00:00.000Z",
+                            "payload": {"type": "item_completed", "item": body}}
+
+                message = lambda text: item({"type": "UserMessage", "content": [{"type": "text", "text": text}]})
+                path = self.jsonl(
+                    codex / "sessions" / "2026" / "04" / "01" / f"rollout-{name}.jsonl",
+                    [{"type": "session_meta", "timestamp": "2026-04-01T08:59:00.000Z",
+                      "payload": {"id": sid, "cwd": str(where)}},
+                     message("one"), message("two"),
+                     item({"type": "CommandExecution", "command": ["ls"], "exit_code": 0})],
+                )
+                stamp = time.time() - age
+                os.utime(path, (stamp, stamp))
+
+            rollout("a", "aaaa1111-codex", cwd, 3600)
+            rollout("b", "bbbb2222-codex", cwd, 4000)
+            rollout("c", "cccc3333-codex", root / "elsewhere", 4200)
+            rollout("d", "dddd4444-codex", cwd, 100)
+            self.run_pending(config, cwd, env, exclude="bbbb2222-codex")
+            self.assertEqual(self.written(vault), {"2026-04-01-codex-aaaa1111.md"})
+            self.run_pending(config, cwd, {"CLAUDE_CONFIG_DIR": str(root / "none"), "CODEX_HOME": str(root / "none")})
+            self.assertEqual(len(self.written(vault)), 1)
+
+    def test_pending_does_nothing_outside_a_vault_project(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd, claude, codex, env = self.pending_world(root)
+            stranger = cwd.parent / "stranger"
+            stranger.mkdir()
+            self.add_session(claude, stranger, "88888888-x", 3600)
+            before = self.tree(vault)
+            self.run_pending(config, stranger, env)
+            self.assertEqual(self.tree(vault), before)
+            self.assertFalse((config.parent / "config.digest-state.json").exists())
+
+    def auto_digest_files(self, vault: Path, names: list[str]) -> None:
+        auto = vault / "projects" / "alpha" / "journal" / "auto"
+        auto.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            (auto / name).write_text("---\ntype: session-digest\ncreated: 2026-11-20\n---\n", encoding="utf-8")
+
+    def start_context(self, config: Path, cwd: Path) -> str:
+        with (
+            mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config)}),
+            mock.patch.object(MODULE.Path, "home", return_value=config.parent / "home"),
+        ):
+            loaded, _ = MODULE.load_config()
+            return MODULE.bounded_context(loaded, str(cwd))
+
+    def test_session_start_reports_digests_newer_than_the_latest_journal_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            journal = vault / "projects" / "alpha" / "journal"
+            line = "- projects/alpha/journal/auto: {} session digest{} newer than the latest journal entry"
+            self.assertNotIn("journal/auto", self.start_context(config, cwd))
+            self.auto_digest_files(vault, ["2026-11-20-claude-aaaaaaaa.md"])
+            self.assertIn(line.format(1, ""), self.start_context(config, cwd))
+            (journal / "2026-11-21.md").write_text("human\n", encoding="utf-8")
+            self.assertNotIn("journal/auto", self.start_context(config, cwd))
+            self.auto_digest_files(
+                vault, ["2026-11-22-claude-bbbbbbbb.md", "2026-11-23-codex-cccccccc.md", "notes.md", ".hidden.md"]
+            )
+            self.assertIn(line.format(2, "s"), self.start_context(config, cwd))
+            elsewhere = cwd.parent / "elsewhere"
+            elsewhere.mkdir()
+            self.assertNotIn("journal/auto", self.start_context(config, elsewhere))
+
+    def test_digest_status_line_stays_within_the_context_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            self.auto_digest_files(
+                vault, [f"2026-11-20-claude-{n:08d}.md" for n in range(MODULE.DIGEST_STATUS_SCAN_LIMIT + 50)]
+            )
+            context = self.start_context(config, cwd)
+            self.assertEqual(context.count("journal/auto"), 1)
+            self.assertIn(f"{MODULE.DIGEST_STATUS_SCAN_LIMIT} session digests newer", context)
+            self.assertLessEqual(len(context), 7500)
+            self.assertLessEqual(MODULE.estimated_tokens(context), 420)
+            self.assertTrue(context.endswith("</obsidian-memory-context>"))
+            self.assertNotIn("[…context truncated", context)
+
+    def native_config(self, config: Path) -> dict:
+        self.config_with(config, recall_provider="native")
+        with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config)}):
+            return MODULE.load_config()[0]
+
+    def written_digest(self, root: Path, vault: Path, config: Path, cwd: Path) -> str:
+        session = self.jsonl(root / "t" / "s.jsonl", self.claude_records(cwd, prompt="Build the widget"))
+        self.run_digest(config, "--session", str(session), "--write")
+        return "projects/alpha/journal/auto/2026-03-01-claude-abcdef12.md"
+
+    def test_recall_excludes_digests_unless_asked_for_native_and_qmd(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            digest_path = self.written_digest(root, vault, config, cwd)
+            (vault / "projects" / "alpha" / "notes.md").write_text(
+                "---\ntype: concept\nstatus: active\n---\nwidget design notes\n", encoding="utf-8"
+            )
+            loaded = self.native_config(config)
+
+            def paths(**options) -> list[str]:
+                payload = MODULE.recall_payload(loaded, "widget", "fast", 5, provider="native", **options)
+                return [hit["path"] for hit in payload["results"]]
+
+            self.assertEqual(paths(), ["projects/alpha/notes.md"])
+            self.assertEqual(set(paths(include_digests=True)), {"projects/alpha/notes.md", digest_path})
+
+            candidates = [
+                {"file": "qmd://obsidian-projects/alpha/journal/auto/2026-03-01-claude-abcdef12.md", "snippet": "widget"},
+                {"file": "qmd://obsidian-projects/alpha/notes.md", "snippet": "widget"},
+            ]
+            with (
+                mock.patch.object(MODULE, "select_recall_provider", return_value=("qmd", "")),
+                mock.patch.object(MODULE, "qmd_recall_candidates", return_value=candidates),
+            ):
+                default = MODULE.recall_payload(loaded, "widget", "fast", 5, provider="qmd")
+                included = MODULE.recall_payload(loaded, "widget", "fast", 5, provider="qmd", include_digests=True)
+            self.assertEqual([h["path"] for h in default["results"]], ["projects/alpha/notes.md"])
+            self.assertEqual(
+                {h["path"] for h in included["results"]}, {"projects/alpha/notes.md", digest_path}
+            )
+
+    def test_recall_cli_flag_reaches_recall_and_evaluate_ignores_digests(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            digest_path = self.written_digest(root, vault, config, cwd)
+            self.native_config(config)
+            with (
+                mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config)}),
+                mock.patch.object(sys, "argv", ["obsidian_memory.py", "recall", "widget", "--include-digests"]),
+                mock.patch.object(MODULE, "recall", return_value=0) as recall,
+            ):
+                MODULE.main()
+            self.assertIs(recall.call_args.kwargs["include_digests"], True)
+            fixture = root / "suite.json"
+            fixture.write_text(json.dumps({"schema_version": 1, "cases": [{
+                "id": "digest-hidden", "query": "widget", "mode": "fast", "provider": "native",
+                "expected_paths": [], "any_of_paths": [], "forbidden_paths": [digest_path],
+                "allow_degraded": False, "expect_empty": True,
+            }]}), encoding="utf-8")
+            out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config)}),
+                contextlib.redirect_stdout(out),
+            ):
+                code = MODULE.evaluate_recall(fixture, True)
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertTrue(json.loads(out.getvalue())["ok"])
+
+    def test_a_written_digest_passes_lint_and_cannot_create_unresolved_links(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            odd = cwd.parent / "x[[Gone]]y" / "alpha"
+            odd.mkdir(parents=True)
+            records = self.claude_records(odd, prompt="See [[Missing Note]] and [[Other|alias]]", reply="Ran [[Nope]]")
+            records.append({"cwd": str(odd), "sessionId": "abcdef12-3456-7890", "isSidechain": False, "type": "assistant",
+                            "message": {"role": "assistant", "content": [
+                                {"type": "tool_use", "name": "Edit", "input": {"file_path": str(odd / "[[Gone]].py")}},
+                                {"type": "tool_use", "name": "Bash", "input": {"command": "echo [[Gone]]"}}]}})
+            session = self.jsonl(root / "t" / "s.jsonl", records)
+            self.run_digest(config, "--session", str(session), "--write")
+            target = vault / "projects" / "alpha" / "journal" / "auto" / "2026-03-01-claude-abcdef12.md"
+            text = target.read_text(encoding="utf-8")
+            self.assertNotIn("[[", text)
+            self.assertIn("type: session-digest", text)
+            self.assertNotIn("status:", text)
+            findings = MODULE.lint_vault({"vault": vault})["findings"]
+            self.assertEqual(
+                [f for f in findings if f["path"] == target.relative_to(vault).as_posix()], []
+            )
 
 
 if __name__ == "__main__":

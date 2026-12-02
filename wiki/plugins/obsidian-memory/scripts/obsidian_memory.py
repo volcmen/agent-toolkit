@@ -8,8 +8,10 @@ import contextlib
 import contextvars
 import datetime as dt
 import json
+import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import statistics
@@ -41,6 +43,7 @@ DEFAULTS: dict[str, Any] = {
     "max_global_tasks": 10,
     "max_project_summaries": 12,
     "auto_commit": False,
+    "auto_digest": False,
     "stop_wait_seconds": 0.0,
     "commit_paths": ["wiki", "projects", "daily", "inbox"],
     "commit_message_prefix": "wiki: agent memory",
@@ -81,6 +84,45 @@ MAX_RECALL_EVAL_PATH_CHARS = 1_000
 RECALL_EVAL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}")
 MAX_AUDIT_FINDINGS = 200
 MAX_AUDIT_HUMAN_PATH_CHARS = 180
+MAX_LINT_FINDINGS = 1000
+MAX_LINT_NOTE_CHARS = 2_000_000
+DEFAULT_LINT_INBOX_DAYS = 14
+DEFAULT_LINT_CAPSULE_DAYS = 30
+QMD_LAG_SCAN_LIMIT = 20_000
+QMD_LAG_SESSION_FILES = 25
+DIGEST_STATUS_SCAN_LIMIT = 500
+QMD_LAG_LINT_SECONDS = 24 * 3600
+LINT_SKIPPED_DIRS = {".git", ".obsidian", ".trash", ".raw", ".claude", "_templates", "Excalidraw"}
+LINT_UNINDEXED_DIRS = {".git", ".obsidian", ".trash"}
+LINT_STATUS_TYPES = {
+    "project",
+    "decision",
+    "ddr",
+    "design",
+    "concept",
+    "entity",
+    "source",
+    "question",
+    "comparison",
+    "domain",
+}
+LINT_DATE_KEYS = ("created", "date")
+LINT_CHECKS = (
+    "frontmatter-missing",
+    "frontmatter-key",
+    "link-unresolved",
+    "inbox-stale",
+    "capsule-empty",
+    "capsule-oversize",
+    "capsule-stale",
+    "index-missing",
+    "qmd-index-stale",
+)
+LINT_INDEX_EXEMPT_NAMES = {"index.md", "hot.md", "log.md", "_index.md"}
+LINT_WIKILINK_RE = re.compile(r"!?\[\[([^\]\r\n]+)\]\]")
+LINT_FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+LINT_INLINE_CODE_RE = re.compile(r"(`+)(?:(?!\1).)+?\1")
+LINT_DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
 MAX_GLOBAL_FRONTMATTER_CHARS = 12_000
 MAX_QMD_REJECTION_TARGETS = 64
 COMMIT_TIMEOUT_SECONDS = 20.0
@@ -122,6 +164,7 @@ class RecallEvalCase:
     forbidden_paths: tuple[str, ...]
     allow_degraded: bool
     include_sensitive: bool = False
+    expect_empty: bool = False
 
 
 @dataclass(frozen=True)
@@ -210,6 +253,8 @@ def load_config() -> tuple[dict[str, Any], Path]:
     auto_commit = config.get("auto_commit")
     if not isinstance(auto_commit, bool):
         raise ConfigurationError(f"{path} field 'auto_commit' must be a boolean")
+    if not isinstance(config.get("auto_digest"), bool):
+        raise ConfigurationError(f"{path} field 'auto_digest' must be a boolean")
     stop_wait = config.get("stop_wait_seconds")
     if (
         isinstance(stop_wait, bool)
@@ -392,6 +437,7 @@ def load_config() -> tuple[dict[str, Any], Path]:
     if not vault.is_dir() or not (vault / "wiki").is_dir():
         raise ConfigurationError(f"vault must contain a wiki directory: {vault}")
     config["vault"] = vault
+    config["_config_path"] = path
     return config, path
 
 
@@ -585,7 +631,86 @@ def session_hot_source(vault: Path, project: str | None, maximum: int) -> tuple[
         if project_hot.is_file():
             return f"projects/{project}/hot.md", without_frontmatter(read_text(project_hot, maximum))
     global_hot = read_text(vault / "wiki" / "hot.md", maximum)
-    return "wiki/hot.md", hot_text_for_project(global_hot, project, set(vault_project_names(vault)))
+    capsule = hot_text_for_project(global_hot, project, set(vault_project_names(vault)))
+    if not focused_hot_text(capsule):
+        routes = recent_project_hot_routes(vault)
+        if routes:
+            return "wiki/hot.md", routes
+    return "wiki/hot.md", capsule
+
+
+def recent_project_hot_routes(vault: Path, count: int = 3) -> str:
+    candidates: list[tuple[float, str, Path]] = []
+    for name in vault_project_names(vault).values():
+        hot = vault / "projects" / name / "hot.md"
+        try:
+            if hot.is_symlink() or not hot.is_file():
+                continue
+            candidates.append((hot.stat().st_mtime, name, hot))
+        except OSError:
+            continue
+    candidates.sort(key=lambda item: (-item[0], item[1].casefold()))
+    lines: list[str] = []
+    for mtime, name, hot in candidates[:count]:
+        updated = parse_frontmatter(hot).get("updated") or dt.date.fromtimestamp(
+            mtime
+        ).isoformat()
+        lines.append(
+            sanitize_reference_text(
+                clipped_line(f"- projects/{name}/hot.md (updated {updated})", 160)
+            )
+        )
+    if not lines:
+        return ""
+    return "\n".join(["No global capsule; recent project capsules:", *lines])
+
+
+def journal_entry_dates(names: list[str]) -> list[dt.date]:
+    dates: list[dt.date] = []
+    for name in names:
+        prefix = LINT_DATE_PREFIX_RE.match(name)
+        entry = parse_iso_date(prefix.group(1)) if prefix and name.endswith(".md") else None
+        if entry is not None:
+            dates.append(entry)
+    return dates
+
+
+def digest_status_lines(vault: Path, project: str | None) -> list[str]:
+    if not project:
+        return []
+    journal = vault / "projects" / project / "journal"
+    try:
+        digests = journal_entry_dates(os.listdir(journal / "auto")[:DIGEST_STATUS_SCAN_LIMIT])
+        latest = max(journal_entry_dates(os.listdir(journal)), default=None)
+    except OSError:
+        return []
+    newer = sum(1 for date in digests if latest is None or date > latest)
+    if not newer:
+        return []
+    noun = "session digest" if newer == 1 else "session digests"
+    return [
+        sanitize_reference_text(
+            clipped_line(
+                f"- projects/{project}/journal/auto: {newer} {noun} newer than the latest journal entry",
+                200,
+            )
+        )
+    ]
+
+
+def capsule_journal_lag(vault: Path, project: str) -> tuple[dt.date, dt.date] | None:
+    hot = vault / "projects" / project / "hot.md"
+    try:
+        if hot.is_symlink() or not hot.is_file():
+            return None
+        updated = parse_iso_date(parse_frontmatter(hot).get("updated", ""))
+        names = os.listdir(vault / "projects" / project / "journal")
+    except OSError:
+        return None
+    latest = max(journal_entry_dates(names), default=None)
+    if updated is None or latest is None or latest <= updated:
+        return None
+    return updated, latest
 
 
 def open_task_lines(path: Path, maximum: int) -> list[str]:
@@ -670,7 +795,7 @@ def quote_reference(text: str) -> str:
 
 def full_context(config: dict[str, Any], cwd: str | None = None) -> str:
     vault: Path = config["vault"]
-    max_chars = int_setting(config, "max_context_chars", 1000, 12000)
+    max_chars = int_setting(config, "max_context_chars", 1000, 10000)
     max_hot = int_setting(config, "max_hot_chars", 300, max_chars - 500)
     global_limit = int_setting(config, "max_global_tasks", 0, 30)
     project_limit = int_setting(config, "max_project_summaries", 0, 40)
@@ -718,6 +843,18 @@ def full_context(config: dict[str, Any], cwd: str | None = None) -> str:
     return "\n".join(lines)
 
 
+def qmd_lag_route_lines(config: dict[str, Any]) -> list[str]:
+    if config.get("qmd_enabled") is not True:
+        return []
+    lag, updated_at = qmd_index_lag(config)
+    if updated_at is None:
+        return ["- qmd index: refresh stamp missing"]
+    if lag is not None and lag >= QMD_LAG_SESSION_FILES:
+        day = dt.date.fromtimestamp(updated_at).isoformat()
+        return [f"- qmd index: {lag} notes changed since refresh on {day}"]
+    return []
+
+
 def focused_context(config: dict[str, Any], cwd: str | None = None) -> str:
     """Emit an L0 orientation capsule; details remain available on demand."""
     vault: Path = config["vault"]
@@ -728,6 +865,13 @@ def focused_context(config: dict[str, Any], cwd: str | None = None) -> str:
     hot = focused_hot_text(hot_source)
     if len(hot) > max_hot:
         hot = hot[: max(0, max_hot - 1)].rstrip() + "…"
+    capsule_lag = (
+        capsule_journal_lag(vault, project)
+        if project and hot_label == f"projects/{project}/hot.md"
+        else None
+    )
+    if capsule_lag:
+        hot_label += f"; updated {capsule_lag[0]}; latest journal {capsule_lag[1]}"
     hot_token_budget = max(48, min(160, max_context_tokens // 2))
     token_limited_hot = truncate_to_token_budget(hot, hot_token_budget)
     if token_limited_hot != hot:
@@ -752,6 +896,8 @@ def focused_context(config: dict[str, Any], cwd: str | None = None) -> str:
         f"- projects/*/tasks/TODO.md: {project_total} project(s) with open tasks",
         f"- inbox/: {unfiled} unfiled note(s)",
         f"- daily/{today}.md: {'exists' if today_exists else 'not created'}",
+        *qmd_lag_route_lines(config),
+        *digest_status_lines(vault, project),
         "",
         "Use targeted recall only when the current task needs durable context; open source notes only when a compact hit is relevant.",
         f"</{REFERENCE_TAG}>",
@@ -760,7 +906,7 @@ def focused_context(config: dict[str, Any], cwd: str | None = None) -> str:
 
 
 def enforce_context_budget(text: str, config: dict[str, Any]) -> str:
-    max_chars = int_setting(config, "max_context_chars", 1000, 12000)
+    max_chars = int_setting(config, "max_context_chars", 1000, 10000)
     max_tokens = int_setting(config, "max_context_tokens", 128, 3000)
     if len(text) <= max_chars and estimated_tokens(text) <= max_tokens:
         return text
@@ -863,6 +1009,12 @@ def memory_commit_lock(vault: Path, wait_seconds: float = 0.0):
     if common.returncode != 0:
         raise RuntimeError(common.stderr or "cannot locate Git metadata")
     lock_path = (vault / common.stdout.strip()).resolve() / "obsidian-memory-commit.lock"
+    with process_lock(lock_path, wait_seconds, "another memory commit is in progress; retry later"):
+        yield
+
+
+@contextlib.contextmanager
+def process_lock(lock_path: Path, wait_seconds: float, busy_message: str):
     # Never unlink this file: a fresh inode would let a second writer lock concurrently.
     give_up = time.monotonic() + wait_seconds
     with lock_path.open("a+b") as lock_file:
@@ -879,7 +1031,7 @@ def memory_commit_lock(vault: Path, wait_seconds: float = 0.0):
                     break
                 except OSError as exc:
                     if time.monotonic() >= give_up:
-                        raise CommitDeferred("another memory commit is in progress; retry later") from exc
+                        raise CommitDeferred(busy_message) from exc
                     time.sleep(LOCK_POLL_SECONDS)
             try:
                 yield
@@ -895,7 +1047,7 @@ def memory_commit_lock(vault: Path, wait_seconds: float = 0.0):
                     break
                 except BlockingIOError as exc:
                     if time.monotonic() >= give_up:
-                        raise CommitDeferred("another memory commit is in progress; retry later") from exc
+                        raise CommitDeferred(busy_message) from exc
                     time.sleep(LOCK_POLL_SECONDS)
             try:
                 yield
@@ -1269,8 +1421,69 @@ def session_start() -> int:
     except ConfigurationError:
         return 0
     cwd = hook.get("cwd")
-    print(bounded_context(config, cwd if isinstance(cwd, str) and cwd else os.getcwd()))
+    directory = cwd if isinstance(cwd, str) and cwd else os.getcwd()
+    print(bounded_context(config, directory))
+    if config["auto_digest"] is True:
+        session_id = hook.get("session_id")
+        with contextlib.suppress(Exception):
+            sys.stdout.flush()
+            spawn_pending_digest(
+                directory,
+                session_id if isinstance(session_id, str) else None,
+            )
     return 0
+
+
+def qmd_refresh_stamp_path(config_file: Path) -> Path:
+    return config_file.with_name(f"{config_file.stem}.qmd-refresh.json")
+
+
+def qmd_index_lag(config: dict[str, Any]) -> tuple[int | None, float | None]:
+    config_file = config.get("_config_path")
+    if not isinstance(config_file, Path):
+        return None, None
+    try:
+        stamp = json.loads(qmd_refresh_stamp_path(config_file).read_text(encoding="utf-8"))
+        updated_at = stamp["updated_at"]
+        if isinstance(updated_at, bool) or not isinstance(updated_at, (int, float)):
+            return None, None
+        updated_at = float(updated_at)
+        dt.date.fromtimestamp(updated_at)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return None, None
+    try:
+        vault: Path = config["vault"]
+        roots = {
+            vault.joinpath(*PurePosixPath(config["qmd_collection_roots"][name]).parts)
+            for name in config["qmd_collections"]
+        }
+        changed: set[str] = set()
+        scanned = 0
+        for root in sorted(roots):
+            for directory, names, files in os.walk(root):
+                in_journal = Path(directory).name == "journal"
+                names[:] = [
+                    name
+                    for name in names
+                    if not name.startswith(".")
+                    and not (in_journal and name == "auto")
+                    and not Path(directory, name).is_symlink()
+                ]
+                for name in files:
+                    scanned += 1
+                    if scanned > QMD_LAG_SCAN_LIMIT:
+                        return len(changed), updated_at
+                    if not name.endswith(".md") or name.startswith("."):
+                        continue
+                    path = Path(directory, name)
+                    try:
+                        if not path.is_symlink() and path.stat().st_mtime > updated_at:
+                            changed.add(str(path))
+                    except OSError:
+                        continue
+        return len(changed), updated_at
+    except (OSError, KeyError, TypeError, ValueError):
+        return None, updated_at
 
 
 def stop_status_path(config_file: Path) -> Path:
@@ -1322,7 +1535,7 @@ def stop_report(
     return f"Earlier background {auto_commit_message(str(previous.get('detail', '')))}"
 
 
-def spawn_stop_commit(run_id: str) -> subprocess.Popen[bytes]:
+def spawn_detached(arguments: list[str]) -> subprocess.Popen[bytes]:
     options: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -1334,9 +1547,20 @@ def spawn_stop_commit(run_id: str) -> subprocess.Popen[bytes]:
     else:
         options["start_new_session"] = True
     return subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), "stop-commit", "--run-id", run_id],
+        [sys.executable, str(Path(__file__).resolve()), *arguments],
         **options,
     )
+
+
+def spawn_stop_commit(run_id: str) -> subprocess.Popen[bytes]:
+    return spawn_detached(["stop-commit", "--run-id", run_id])
+
+
+def spawn_pending_digest(cwd: str, session_id: str | None) -> subprocess.Popen[bytes]:
+    arguments = ["digest", "--pending", f"--cwd={cwd}"]
+    if session_id and DIGEST_SESSION_ID_RE.fullmatch(session_id):
+        arguments.append(f"--exclude-session={session_id}")
+    return spawn_detached(arguments)
 
 
 def vault_listable(vault: Path) -> bool:
@@ -1403,6 +1627,36 @@ def explicit_commit(paths: list[str] | None = None) -> int:
     return 0 if ok else 1
 
 
+_QMD_COLLECTION_RE = re.compile(r"^\s*([A-Za-z0-9._-]+) \(qmd://[^)\s]*\)\s*$")
+_QMD_FILES_RE = re.compile(r"^\s*Files:\s+(\d+)(?:\s+\(updated ([^)]*)\))?\s*$")
+
+
+def qmd_unpopulated_reason(output: str, collections: list[str]) -> str:
+    parsed: dict[str, tuple[int, str]] = {}
+    current = ""
+    for line in output.splitlines():
+        header = _QMD_COLLECTION_RE.match(line)
+        if header:
+            current = header.group(1)
+            continue
+        files = _QMD_FILES_RE.match(line)
+        if files and current and current not in parsed:
+            parsed[current] = (int(files.group(1)), (files.group(2) or "").strip())
+    problems: list[str] = []
+    for name in collections:
+        if name not in parsed:
+            problems.append(f"{name} missing from qmd status")
+            continue
+        count, updated = parsed[name]
+        if count == 0:
+            problems.append(f"{name} has 0 files indexed")
+        elif updated.lower() == "never":
+            problems.append(f"{name} never updated")
+    if not problems:
+        return ""
+    return clipped_line("qmd index not populated: " + "; ".join(problems), 300)
+
+
 def qmd_status(config: dict[str, Any]) -> dict[str, Any]:
     enabled = config["qmd_enabled"]
     executable = shutil.which("qmd")
@@ -1438,6 +1692,13 @@ def qmd_status(config: dict[str, Any]) -> dict[str, Any]:
         pass
     if not enabled:
         return result
+    lag, updated_at = qmd_index_lag(config)
+    result["index_lag_files"] = lag
+    result["index_refreshed_at"] = (
+        None
+        if updated_at is None
+        else dt.datetime.fromtimestamp(updated_at).astimezone().isoformat(timespec="seconds")
+    )
     try:
         status = subprocess.run(
             [executable, "status"],
@@ -1448,6 +1709,14 @@ def qmd_status(config: dict[str, Any]) -> dict[str, Any]:
         )
         result["healthy"] = status.returncode == 0
         status_output = status.stdout or status.stderr
+        if result["healthy"]:
+            reason = qmd_unpopulated_reason(
+                status.stdout if isinstance(status.stdout, str) else "",
+                config["qmd_collections"],
+            )
+            if reason:
+                result["healthy"] = False
+                result["reason"] = reason
         result["status"] = clipped_line(
             status_output if isinstance(status_output, str) else "", 1000
         )
@@ -1525,6 +1794,7 @@ FrontmatterValue = Union[str, list[str]]
 _FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(.*?)\s*$")
 _FRONTMATTER_LIST_ITEM_RE = re.compile(r"^[ \t]+-[ \t]+(.*?)\s*$")
 _OBSIDIAN_WIKILINK_TOKEN_RE = re.compile(r"\[\[[^\[\]\r\n]+\]\]")
+_YAML_NULLS = {"null", "Null", "NULL", "~"}
 
 
 def _without_yaml_comment(value: str) -> str:
@@ -1550,7 +1820,7 @@ def _without_yaml_comment(value: str) -> str:
 def _frontmatter_scalar(value: str) -> str | None:
     """Accept one inert scalar and reject YAML constructs this parser does not own."""
     value = _without_yaml_comment(value).strip()
-    if not value:
+    if not value or value in _YAML_NULLS:
         return None
     if value[0] in {"'", '"'} and len(value) >= 2 and value[-1] == value[0]:
         return value[1:-1]
@@ -1637,10 +1907,29 @@ def parse_frontmatter_document(
     return _parse_frontmatter_prefix(read_frontmatter_prefix(path, limit))
 
 
+def recall_metadata_scalars(
+    document: dict[str, FrontmatterValue],
+) -> dict[str, str]:
+    metadata = {
+        key: value for key, value in document.items() if isinstance(value, str)
+    }
+    successors = document.get("superseded_by")
+    if isinstance(successors, list):
+        metadata["superseded_by"] = "\n".join(successors)
+    return metadata
+
+
+def supersession_references(metadata: dict[str, str]) -> list[str]:
+    return [
+        item.strip()
+        for item in metadata.get("superseded_by", "").splitlines()
+        if item.strip()
+    ]
+
+
 def parse_frontmatter(path: Path, limit: int = 12_000) -> dict[str, str]:
     """Return scalar recall metadata without executing or depending on YAML."""
-    document = parse_frontmatter_document(path, limit)
-    return {key: value for key, value in document.items() if isinstance(value, str)}
+    return recall_metadata_scalars(parse_frontmatter_document(path, limit))
 
 
 _AUDIT_ACTION_CLASSES = {"fact", "decision", "heuristic"}
@@ -2099,7 +2388,10 @@ def _strict_global_frontmatter(
 
 
 def classify_recall_record(
-    config: dict[str, Any], path: Path, vault_relative: str
+    config: dict[str, Any],
+    path: Path,
+    vault_relative: str,
+    include_digests: bool = False,
 ) -> RecallRecordClassification:
     """Classify one resolved recall result without trusting provider metadata."""
     if is_global_memory_path(config, vault_relative) and not is_global_record_path(
@@ -2110,15 +2402,15 @@ def classify_recall_record(
         document = _strict_recall_frontmatter(path, required=False)
         if document is None:
             return RecallRecordClassification(False, {}, None, False)
+        if document.get("type") == "session-digest" and not include_digests:
+            return RecallRecordClassification(False, {}, None, False)
         sensitivity = document.get("sensitivity")
         if "sensitivity" in document and (
             not isinstance(sensitivity, str)
             or sensitivity not in GLOBAL_SENSITIVITIES
         ):
             return RecallRecordClassification(False, {}, None, False)
-        metadata = {
-            key: value for key, value in document.items() if isinstance(value, str)
-        }
+        metadata = recall_metadata_scalars(document)
         return RecallRecordClassification(
             True,
             metadata,
@@ -2136,9 +2428,7 @@ def classify_recall_record(
     sensitivity = document.get("sensitivity")
     if findings or not isinstance(sensitivity, str):
         return RecallRecordClassification(False, {}, None, True)
-    metadata = {
-        key: value for key, value in document.items() if isinstance(value, str)
-    }
+    metadata = recall_metadata_scalars(document)
     return RecallRecordClassification(True, metadata, sensitivity, True)
 
 
@@ -2681,8 +2971,7 @@ def audit_vault(config: dict[str, Any]) -> dict[str, Any]:
                     )
                 )
         recall_metadata = parse_frontmatter(path)
-        successor = recall_metadata.get("superseded_by")
-        if isinstance(successor, str) and successor.strip():
+        if supersession_references(recall_metadata):
             route = follow_supersession_chain(
                 config,
                 source_path=path,
@@ -2794,6 +3083,273 @@ def audit(as_json: bool) -> int:
                 f"{field}: {finding['detail']}"
             )
     return 0 if report["ok"] else 1
+
+
+def _lint_markdown_files(vault: Path) -> list[Path]:
+    found: list[Path] = []
+    for directory, names, files in os.walk(vault):
+        base = Path(directory)
+        relative = base.relative_to(vault).as_posix()
+        prefix = "" if relative == "." else relative + "/"
+        names[:] = sorted(
+            name
+            for name in names
+            if name not in LINT_SKIPPED_DIRS
+            and not (base / name).is_symlink()
+            and prefix + name != "projects/_TEMPLATE"
+        )
+        found.extend(
+            base / name
+            for name in sorted(files)
+            if name.endswith(".md") and not (base / name).is_symlink()
+        )
+    return found
+
+
+def _lint_file_index(vault: Path) -> dict[str, list[str]]:
+    suffixes: dict[str, list[str]] = {}
+    for directory, names, files in os.walk(vault):
+        names[:] = [name for name in names if name not in LINT_UNINDEXED_DIRS]
+        for name in files:
+            relative = (Path(directory) / name).relative_to(vault).as_posix()
+            parts = relative.split("/")
+            for start in range(len(parts)):
+                suffixes.setdefault("/".join(parts[start:]).casefold(), []).append(relative)
+    return suffixes
+
+
+def _lint_link_target(raw: str) -> str:
+    target = raw.split("|", 1)[0].rstrip("\\")
+    target = target.split("#", 1)[0].split("^", 1)[0]
+    return target.strip()
+
+
+def _lint_resolve_link(
+    index: dict[str, list[str]], note_relative: str, target: str
+) -> list[str]:
+    if not target:
+        return [note_relative]
+    folder = PurePosixPath(note_relative).parent
+    names = [target.lstrip("/")]
+    if not target.lower().endswith(".md"):
+        names.append(names[0] + ".md")
+    matches: list[str] = []
+    for name in names:
+        for candidate in (name, str(folder / name)):
+            normalized = os.path.normpath(candidate).replace(os.sep, "/")
+            matches.extend(index.get(normalized.casefold(), []))
+    return matches
+
+
+def _lint_wikilink_targets(text: str) -> list[str]:
+    kept: list[str] = []
+    fence = ""
+    for line in text.splitlines():
+        marker = LINT_FENCE_RE.match(line)
+        if fence:
+            if marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence):
+                fence = ""
+            continue
+        if marker:
+            fence = marker.group(1)
+            continue
+        kept.append(LINT_INLINE_CODE_RE.sub("", line))
+    targets: list[str] = []
+    for raw in LINT_WIKILINK_RE.findall("\n".join(kept)):
+        if "<%" in raw:
+            continue
+        target = _lint_link_target(raw)
+        if target not in targets:
+            targets.append(target)
+    return targets
+
+
+def _lint_has_frontmatter_block(text: str) -> bool:
+    lines = text.splitlines()
+    return bool(lines) and lines[0] == "---" and "---" in lines[1:]
+
+
+def _lint_note_age_days(path: Path, today: dt.date) -> int:
+    prefix = LINT_DATE_PREFIX_RE.match(path.name)
+    note_date = parse_iso_date(prefix.group(1)) if prefix else None
+    if note_date is None:
+        try:
+            note_date = dt.date.fromtimestamp(path.stat().st_mtime)
+        except OSError:
+            return 0
+    return (today - note_date).days
+
+
+def lint_vault(
+    config: dict[str, Any],
+    inbox_days: int = DEFAULT_LINT_INBOX_DAYS,
+    capsule_days: int = DEFAULT_LINT_CAPSULE_DAYS,
+) -> dict[str, Any]:
+    vault = config.get("vault")
+    if not isinstance(vault, Path) or not vault.is_dir():
+        raise ConfigurationError("lint vault is invalid")
+    files = _lint_markdown_files(vault)
+    index = _lint_file_index(vault)
+    today = dt.date.today()
+    findings: list[AuditFinding] = []
+
+    def warn(code: str, path: str, field: str | None, detail: str) -> None:
+        findings.append(AuditFinding("warning", code, path, field, detail))
+
+    catalog_links: dict[str, set[str]] = {"wiki/index.md": set(), "projects/_index.md": set()}
+    for path in files:
+        relative = path.relative_to(vault).as_posix()
+        text = read_text(path, MAX_LINT_NOTE_CHARS)
+        if relative != "CLAUDE.md" and not relative.endswith(".excalidraw.md"):
+            if not _lint_has_frontmatter_block(text):
+                warn("frontmatter-missing", relative, None, "note has no frontmatter block")
+            else:
+                metadata = _parse_frontmatter_prefix(text)
+                note_type = metadata.get("type")
+                required = [] if note_type is not None else ["type"]
+                if isinstance(note_type, str) and note_type in LINT_STATUS_TYPES:
+                    required.append("status")
+                for key in required:
+                    if key not in metadata:
+                        warn("frontmatter-key", relative, key, f"required key {key} is absent")
+                if not any(key in metadata for key in LINT_DATE_KEYS):
+                    warn(
+                        "frontmatter-key",
+                        relative,
+                        "created",
+                        "required key created (or date) is absent",
+                    )
+        for target in _lint_wikilink_targets(text):
+            matches = _lint_resolve_link(index, relative, target)
+            if relative in catalog_links:
+                catalog_links[relative].update(matches)
+            if not matches:
+                warn(
+                    "link-unresolved",
+                    relative,
+                    None,
+                    f"wikilink target {format_audit_human_path(target)} does not resolve",
+                )
+        if relative.startswith("inbox/") and path.name != "_index.md":
+            age = _lint_note_age_days(path, today)
+            if age > inbox_days:
+                warn("inbox-stale", relative, None, f"inbox note is {age} days old")
+
+    capsule = hot_text_for_project(
+        read_text(vault / "wiki" / "hot.md", 12_000), None, set(vault_project_names(vault))
+    )
+    focused = focused_hot_text(capsule)
+    token_cap = max(48, min(160, int_setting(config, "max_context_tokens", 128, 3000) // 2))
+    if not focused:
+        warn("capsule-empty", "wiki/hot.md", None, "outside a project the capsule is empty")
+    elif estimated_tokens(focused) > token_cap:
+        warn(
+            "capsule-oversize",
+            "wiki/hot.md",
+            None,
+            f"capsule is {estimated_tokens(focused)} tokens, above the {token_cap} token cap",
+        )
+
+    global_updated = parse_iso_date(
+        parse_frontmatter(vault / "wiki" / "hot.md").get("updated", "")
+    )
+    if global_updated is not None and (today - global_updated).days > capsule_days:
+        warn(
+            "capsule-stale",
+            "wiki/hot.md",
+            None,
+            f"updated {global_updated}, {(today - global_updated).days} days ago",
+        )
+    for name in sorted(vault_project_names(vault).values()):
+        lag = capsule_journal_lag(vault, name)
+        if lag:
+            warn(
+                "capsule-stale",
+                f"projects/{name}/hot.md",
+                None,
+                f"updated {lag[0]}; latest journal {lag[1]}",
+            )
+
+    if config.get("qmd_enabled") is True:
+        lag_files, updated_at = qmd_index_lag(config)
+        if updated_at is None:
+            warn("qmd-index-stale", "qmd", None, "refresh stamp is missing or unreadable")
+        elif lag_files and time.time() - updated_at > QMD_LAG_LINT_SECONDS:
+            warn(
+                "qmd-index-stale",
+                "qmd",
+                None,
+                f"{lag_files} notes changed since refresh on "
+                f"{dt.date.fromtimestamp(updated_at).isoformat()}",
+            )
+
+    indexed = {item.casefold() for item in catalog_links["wiki/index.md"]}
+    for path in files:
+        relative = path.relative_to(vault).as_posix()
+        if (
+            relative.startswith("wiki/")
+            and path.name not in LINT_INDEX_EXEMPT_NAMES
+            and not relative.startswith("wiki/meta/lint-report-")
+            and not relative.startswith("wiki/global/records/")
+            and relative.casefold() not in indexed
+        ):
+            warn("index-missing", relative, None, "wiki page is not linked from wiki/index.md")
+    linked_projects = {
+        item.split("/")[1].casefold()
+        for item in catalog_links["projects/_index.md"]
+        if item.startswith("projects/") and item.count("/") > 1
+    }
+    for name in sorted(vault_project_names(vault).values()):
+        if name.casefold() not in linked_projects:
+            warn(
+                "index-missing",
+                f"projects/{name}",
+                None,
+                "project folder is not linked from projects/_index.md",
+            )
+
+    findings.sort(key=lambda item: (item.path, item.code, item.detail))
+    checks = {code: sum(item.code == code for item in findings) for code in LINT_CHECKS}
+    return {
+        "ok": True,
+        "files_scanned": len(files),
+        "counts": {"errors": 0, "warnings": len(findings), "checks": checks},
+        "truncated": len(findings) > MAX_LINT_FINDINGS,
+        "findings": [item.as_dict() for item in findings[:MAX_LINT_FINDINGS]],
+    }
+
+
+def lint(as_json: bool, inbox_days: int, capsule_days: int) -> int:
+    try:
+        config, _ = load_config()
+        report = lint_vault(config, inbox_days, capsule_days)
+    except Exception:
+        if as_json:
+            print(json.dumps({"ok": False, "error": "configuration-error"}, indent=2))
+        else:
+            print("lint: configuration-error", file=sys.stderr)
+        return 2
+
+    if as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    counts = report["counts"]
+    per_check = " ".join(f"{code}={count}" for code, count in counts["checks"].items())
+    print(
+        "lint: "
+        f"ok={str(report['ok']).lower()} "
+        f"files={report['files_scanned']} "
+        f"warnings={counts['warnings']} "
+        f"truncated={str(report['truncated']).lower()} "
+        f"{per_check}"
+    )
+    for finding in report["findings"]:
+        field = f" field={finding['field']}" if finding.get("field") else ""
+        print(
+            f"{finding['severity']} {finding['code']} "
+            f"{format_audit_human_path(finding['path'])}{field}: {finding['detail']}"
+        )
+    return 0
 
 
 def qmd_segment_key(segment: str, *, is_file: bool) -> str:
@@ -3325,32 +3881,35 @@ def extend_rejected_supersession_paths(
     rejected_paths: set[str],
 ) -> None:
     """Taint a rejected provider alias and its bounded successor lineage."""
-    current_path = source_path
-    current_relative = source_relative
     seen: set[str] = set()
-    for _hop in range(MAX_SUPERSESSION_HOPS + 1):
+    pending = [(source_path, source_relative, 0)]
+    while pending:
+        current_path, current_relative, hop = pending.pop()
+        if hop > MAX_SUPERSESSION_HOPS:
+            continue
         rejected_paths.add(current_relative)
         if current_relative in seen:
-            return
+            continue
         seen.add(current_relative)
         classification = classify_recall_record(
             config, current_path, current_relative
         )
         if not classification.allowed:
-            return
-        reference = classification.metadata.get("superseded_by", "")
-        if not reference:
-            return
-        resolved = resolve_vault_reference_detailed(
-            config,
-            reference,
-            source_path=current_path,
-            allowed_roots=allowed_roots,
-        )
-        if resolved.issue or resolved.path is None or resolved.vault_relative is None:
-            return
-        current_path = resolved.path
-        current_relative = resolved.vault_relative
+            continue
+        for reference in supersession_references(classification.metadata):
+            resolved = resolve_vault_reference_detailed(
+                config,
+                reference,
+                source_path=current_path,
+                allowed_roots=allowed_roots,
+            )
+            if (
+                resolved.issue
+                or resolved.path is None
+                or resolved.vault_relative is None
+            ):
+                continue
+            pending.append((resolved.path, resolved.vault_relative, hop + 1))
 
 
 def follow_supersession_chain(
@@ -3366,16 +3925,43 @@ def follow_supersession_chain(
     blocked_paths: set[str] | None = None,
 ) -> SupersessionResult:
     """Resolve a stale note's bounded successor chain inside recall boundaries."""
-    seen = {source_relative}
-    current_path = source_path
-    current_metadata = metadata
-    governed_global_chain = global_origin or is_global_record_path(
-        config, source_relative
-    )
-    for _hop in range(MAX_SUPERSESSION_HOPS):
-        reference = current_metadata.get("superseded_by", "")
-        if not reference:
-            return SupersessionResult(None, None, {}, "", "missing-reference")
+
+    def fail(issue: str, state: str = "") -> SupersessionResult:
+        return SupersessionResult(None, None, {}, state, issue)
+
+    def walk(
+        current_path: Path,
+        current_metadata: dict[str, str],
+        seen: frozenset[str],
+        governed_global_chain: bool,
+        hop: int,
+    ) -> SupersessionResult:
+        if hop >= MAX_SUPERSESSION_HOPS:
+            return fail("hop-limit")
+        references = supersession_references(current_metadata)
+        if not references:
+            return fail("missing-reference")
+        first_failure: SupersessionResult | None = None
+        for reference in references:
+            result = follow(
+                current_path,
+                reference,
+                seen,
+                governed_global_chain,
+                hop,
+            )
+            if result.issue is None:
+                return result
+            first_failure = first_failure or result
+        return first_failure or fail("missing-reference")
+
+    def follow(
+        current_path: Path,
+        reference: str,
+        seen: frozenset[str],
+        governed_global_chain: bool,
+        hop: int,
+    ) -> SupersessionResult:
         resolved = resolve_vault_reference_detailed(
             config,
             reference,
@@ -3383,55 +3969,55 @@ def follow_supersession_chain(
             allowed_roots=allowed_roots,
         )
         if resolved.issue or resolved.path is None or resolved.vault_relative is None:
-            return SupersessionResult(
-                None,
-                None,
-                {},
-                "",
-                resolved.issue or "missing",
-            )
-        if (
-            blocked_paths is not None
-            and resolved.vault_relative in blocked_paths
-        ):
-            return SupersessionResult(None, None, {}, "", "blocked")
+            return fail(resolved.issue or "missing")
+        if blocked_paths is not None and resolved.vault_relative in blocked_paths:
+            return fail("blocked")
         if not path_in_scope(resolved.vault_relative, scope):
-            return SupersessionResult(None, None, {}, "", "out-of-scope")
+            return fail("out-of-scope")
         if resolved.vault_relative in seen:
-            return SupersessionResult(None, None, {}, "", "cycle")
-        seen.add(resolved.vault_relative)
-        current_path = resolved.path
+            return fail("cycle")
         successor_is_global = is_global_record_path(
             config, resolved.vault_relative
         )
         if governed_global_chain and not successor_is_global:
-            return SupersessionResult(None, None, {}, "", "cross-namespace")
+            return fail("cross-namespace")
         classification = classify_recall_record(
-            config, current_path, resolved.vault_relative
+            config, resolved.path, resolved.vault_relative
         )
         if not classification.allowed:
-            return SupersessionResult(None, None, {}, "", "invalid-global-record")
-        governed_global_chain = governed_global_chain or successor_is_global
+            return fail("invalid-global-record")
         if (
             include_sensitive is not None
             and classification.sensitivity in {"private", "restricted"}
             and not include_sensitive
         ):
-            return SupersessionResult(None, None, {}, "", "sensitive")
-        current_metadata = classification.metadata
-        state = memory_state(current_metadata)
+            return fail("sensitive")
+        state = memory_state(classification.metadata)
         if state == "stale":
-            continue
+            return walk(
+                resolved.path,
+                classification.metadata,
+                seen | {resolved.vault_relative},
+                governed_global_chain or successor_is_global,
+                hop + 1,
+            )
         if state in {"future", "expired"}:
-            return SupersessionResult(None, None, {}, state, state)
+            return fail(state, state)
         return SupersessionResult(
-            current_path,
+            resolved.path,
             resolved.vault_relative,
-            current_metadata,
+            classification.metadata,
             state,
             None,
         )
-    return SupersessionResult(None, None, {}, "", "hop-limit")
+
+    return walk(
+        source_path,
+        metadata,
+        frozenset({source_relative}),
+        global_origin or is_global_record_path(config, source_relative),
+        0,
+    )
 
 
 def validity_warning(metadata: dict[str, str]) -> str:
@@ -3506,14 +4092,18 @@ def supersession_redirect(
         hit["snippet"] = source_preview
     governance: dict[str, str] = {"state": replacement_state}
     for key in (
+        "type",
         "status",
         "memory_class",
         "confidence",
         "valid_from",
         "valid_until",
+        "created",
         "updated",
     ):
         value = replacement_metadata.get(key)
+        if not value and key == "created":
+            value = replacement_metadata.get("date")
         if value:
             governance[key] = sanitize_reference_text(clipped_line(value, 240))
     warning = validity_warning(replacement_metadata)
@@ -3536,6 +4126,7 @@ def compact_recall_results(
     provider: str = "native",
     blocked_paths: set[str] | None = None,
     rejection_state: RecallRejectionState | None = None,
+    include_digests: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     """Turn provider rows into governed, scoped, token-bounded L1 hits."""
     if include_sensitive:
@@ -3603,7 +4194,7 @@ def compact_recall_results(
         if not path_in_scope(vault_relative, scope):
             continue
         classification = classify_recall_record(
-            config, source_path, vault_relative
+            config, source_path, vault_relative, include_digests
         )
         if not classification.allowed:
             continue
@@ -3651,15 +4242,19 @@ def compact_recall_results(
 
         governance: dict[str, str] = {"state": state}
         for key in (
+            "type",
             "status",
             "memory_class",
             "confidence",
             "valid_from",
             "valid_until",
             "superseded_by",
+            "created",
             "updated",
         ):
             value = metadata.get(key)
+            if not value and key == "created":
+                value = metadata.get("date")
             if value:
                 governance[key] = sanitize_reference_text(clipped_line(value, 240))
         warning = validity_warning(metadata)
@@ -4020,6 +4615,7 @@ def recall_payload(
     provider: str | None = None,
     scope: str | None = None,
     include_sensitive: bool = False,
+    include_digests: bool = False,
 ) -> dict[str, Any]:
     normalized_scope = (
         validate_sensitive_scope(config, scope)
@@ -4122,6 +4718,7 @@ def recall_payload(
                 else None
             ),
             rejection_state=rejection_state,
+            include_digests=include_digests,
         )
     except ValueError as exc:
         raise RecallProviderError(f"recall provider returned invalid results: {exc}") from exc
@@ -4146,6 +4743,7 @@ def recall_payload(
             scope=normalized_scope,
             provider="native",
             blocked_paths=rejection_state.paths,
+            include_digests=include_digests,
         )
         if native_compact:
             active_provider = "native"
@@ -4195,6 +4793,7 @@ _RECALL_EVAL_CASE_KEYS = {
     "forbidden_paths",
     "allow_degraded",
     "include_sensitive",
+    "expect_empty",
 }
 _RECALL_EVAL_REQUIRED_CASE_KEYS = {
     "id",
@@ -4387,6 +4986,16 @@ def load_recall_eval_suite(
         include_sensitive = raw_case.get("include_sensitive", False)
         if not isinstance(include_sensitive, bool):
             raise _evaluation_field_error(case_label, "include_sensitive")
+        expect_empty = raw_case.get("expect_empty", False)
+        if not isinstance(expect_empty, bool) or (
+            expect_empty
+            and (
+                mode != "fast"
+                or raw_case["expected_paths"]
+                or raw_case["any_of_paths"]
+            )
+        ):
+            raise _evaluation_field_error(case_label, "expect_empty")
 
         cases.append(
             RecallEvalCase(
@@ -4420,6 +5029,7 @@ def load_recall_eval_suite(
                 ),
                 allow_degraded=allow_degraded,
                 include_sensitive=include_sensitive,
+                expect_empty=expect_empty,
             )
         )
     return cases
@@ -4560,11 +5170,17 @@ def evaluate_recall_cases(
                 reasons.append("missing-any-of")
             if any(path in returned for path in case.forbidden_paths):
                 reasons.append("forbidden-returned")
+            if case.expect_empty and paths:
+                reasons.append("unexpected-results")
             if degraded and not case.allow_degraded:
                 reasons.append("unexpected-degradation")
             if result_tokens > payload["result_token_limit"]:
                 reasons.append("token-limit-exceeded")
 
+        wanted = {*case.expected_paths, *case.any_of_paths}
+        first_hit_rank = next(
+            (rank for rank, path in enumerate(paths, start=1) if path in wanted), None
+        )
         case_passed = not reasons
         if case_passed:
             passed += 1
@@ -4585,6 +5201,7 @@ def evaluate_recall_cases(
                 "filtered_stale": filtered_stale,
                 "filtered_sensitive": filtered_sensitive,
                 "paths": paths,
+                "first_hit_rank": first_hit_rank,
             }
         )
 
@@ -4643,6 +5260,7 @@ def recall(
     provider: str | None = None,
     scope: str | None = None,
     include_sensitive: bool = False,
+    include_digests: bool = False,
 ) -> int:
     try:
         config, _ = load_config()
@@ -4656,6 +5274,7 @@ def recall(
             provider=provider,
             scope=scope,
             include_sensitive=include_sensitive,
+            include_digests=include_digests,
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -4690,11 +5309,12 @@ def qmd_recall(
 
 def qmd_refresh(embed: bool) -> int:
     try:
-        config, _ = load_config()
+        config, path = load_config()
         executable = require_qmd(config)
     except ConfigurationError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    started = time.time()
     commands = [[executable, "update"]]
     if embed:
         commands.append([executable, "embed"])
@@ -4715,6 +5335,9 @@ def qmd_refresh(embed: bool) -> int:
         if result.returncode:
             print(result.stderr.strip() or "QMD refresh failed", file=sys.stderr)
             return result.returncode
+    write_stop_status(
+        qmd_refresh_stamp_path(path), {"updated_at": started, "embedded": embed}
+    )
     return 0
 
 
@@ -4762,11 +5385,12 @@ def doctor(as_json: bool) -> int:
                 "vault": str(vault),
                 "git_repository": (vault / ".git").exists(),
                 "auto_commit": config["auto_commit"],
+                "auto_digest": config["auto_digest"],
                 "commit_paths": config.get("commit_paths", []),
                 "context_profile": config["context_profile"],
                 "context_chars": len(context),
                 "context_char_limit": int_setting(
-                    config, "max_context_chars", 1000, 12000
+                    config, "max_context_chars", 1000, 10000
                 ),
                 "context_estimated_tokens": context_tokens,
                 "context_token_limit": int_setting(
@@ -4793,6 +5417,999 @@ def doctor(as_json: bool) -> int:
         for key, value in report.items():
             print(f"{key}: {value}")
     return 0 if report["ok"] else 1
+
+
+DIGEST_MAX_BYTES = 64 * 1024 * 1024
+DIGEST_MAX_LINE_BYTES = 4 * 1024 * 1024
+DIGEST_MAX_SUBAGENT_FILES = 50
+DIGEST_MAX_LIST = 25
+DIGEST_MAX_TOOL_NAMES = 40
+DIGEST_TEXT_CHARS = 400
+DIGEST_SCAN_CHARS = 20_000
+DIGEST_WITHHELD = "(withheld: sensitive pattern)"
+DIGEST_CODEX_SCAN_FILES = 500
+DIGEST_PENDING_MAX_AGE_SECONDS = 14 * 86400
+DIGEST_PENDING_IDLE_SECONDS = 1800
+DIGEST_PENDING_LIMIT = 3
+DIGEST_PENDING_BUDGET_SECONDS = 60.0
+DIGEST_STATE_MAX_ENTRIES = 500
+DIGEST_STATE_MAX_BYTES = 256 * 1024
+DIGEST_SESSION_ID_RE = re.compile(r"[A-Za-z0-9-]{1,80}")
+DIGEST_SENSITIVE_RES = tuple(
+    re.compile(pattern)
+    for pattern in (
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY|PRIVATE KEY-----",
+        r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+        r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})",
+        r"\bxox[abprs]-[A-Za-z0-9-]{10,}",
+        r"\bsk-[A-Za-z0-9_-]{16,}",
+        r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.",
+        r"(?i)\bauthorization\s*:",
+        r"(?i)\bbearer\s+\S{6,}",
+        r"://[^/\s@]+@",
+        r"(?i)[\w.-]*(?:password|passwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key)[\w.-]*\s*[:=]\s*\S",
+        r"(?m)^\s*(?:export\s+)?[A-Z][A-Z0-9_]{2,}=\S",
+        r"(?i)<\s*/?\s*private\b",
+    )
+)
+DIGEST_RUN_RE = re.compile(r"[A-Za-z0-9+/_=-]{32,}")
+DIGEST_REMINDER_RE = re.compile(
+    r"<system-reminder>.*?(?:</system-reminder>|\Z)", re.DOTALL
+)
+DIGEST_WRAPPER_RE = re.compile(
+    r"<(command-name|command-message|command-args|local-command-stdout"
+    r"|local-command-stderr|local-command-caveat)>.*?(?:</\1>|\Z)",
+    re.DOTALL,
+)
+DIGEST_TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2})?")
+DIGEST_NAME_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+DIGEST_HEAD_RE = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_+-]{0,31}"
+    r"|[A-Za-z_][A-Za-z0-9_+-]{0,27}\.(?:sh|py|js|ts|rb|mjs|cjs|pl)"
+)
+DIGEST_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+DIGEST_SUBCOMMAND_RE = re.compile(r"[a-z][a-z-]{0,23}")
+DIGEST_SUBCOMMAND_HOSTS = {
+    "git", "bun", "npm", "pnpm", "yarn", "uv", "cargo", "go", "docker",
+    "gh", "brew", "pip", "pip3", "kubectl", "make", "just", "poetry",
+}
+DIGEST_DROPPED_HEADS = {
+    "cd", "export", "set", "for", "case", "select", "fi", "done", "esac", "in",
+    "function", "[", "[[", "]", "]]", "((", "}", "break", "continue", "return",
+    "local", "declare", "unset", "shift", "wait", "true", "false",
+}
+DIGEST_PASSTHROUGH = {"if", "then", "else", "elif", "do", "while", "until", "!", "{"}
+DIGEST_WRAPPERS = {
+    "sudo", "env", "time", "nohup", "xargs", "timeout", "nice", "command", "exec",
+}
+DIGEST_WRAPPER_OPTION_ARGS = {
+    "sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "-R"},
+    "env": {"-u", "-C", "-S"},
+    "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a"},
+    "timeout": {"-s", "-k"},
+    "nice": {"-n"},
+    "time": {"-f", "-o"},
+}
+DIGEST_SHELLS = {"sh", "bash", "zsh", "fish", "dash"}
+DIGEST_CLAUDE_EDIT_TOOLS = {"Write", "Edit", "MultiEdit"}
+DIGEST_CODEX_TOOL_ITEMS = {
+    "CommandExecution", "FileChange", "McpToolCall", "ImageView",
+    "CollabAgentToolCall", "SubAgentActivity", "Extension",
+}
+
+
+def digest_is_sensitive(text: str, entropy_runs: bool = True) -> bool:
+    if any(pattern.search(text) for pattern in DIGEST_SENSITIVE_RES):
+        return True
+    if not entropy_runs:
+        return False
+    for run in DIGEST_RUN_RE.findall(text):
+        if not (any(c.isdigit() for c in run) and any(c.isalpha() for c in run)):
+            continue
+        counts = {c: run.count(c) for c in set(run)}
+        entropy = -sum(n / len(run) * math.log2(n / len(run)) for n in counts.values())
+        if entropy >= 4.0:
+            return True
+    return False
+
+
+def digest_free_text(text: str, *, strip_reminders: bool = False) -> str | None:
+    if strip_reminders:
+        text = DIGEST_WRAPPER_RE.sub(
+            " ", DIGEST_REMINDER_RE.sub(" ", text[:DIGEST_SCAN_CHARS * 10])
+        )
+    text = text[:DIGEST_SCAN_CHARS]
+    if not text.strip():
+        return None
+    if digest_is_sensitive(text):
+        return DIGEST_WITHHELD
+    clipped = sanitize_reference_text(clipped_line(text, DIGEST_TEXT_CHARS))
+    return clipped.replace("[[", "[ [").replace("]]", "] ]")
+
+
+def digest_safe_name(value: Any) -> str:
+    if isinstance(value, str) and DIGEST_NAME_RE.fullmatch(value):
+        return value
+    return "(other)"
+
+
+def digest_split_command(text: str) -> list[list[str]]:
+    segments: list[list[str]] = [[]]
+    current = segments[0]
+    stack: list[tuple[str, list[str] | None]] = []
+    heredocs: list[tuple[str, bool]] = []
+    word: list[str] = []
+    open_word = False
+    only_digits = True
+    skip = False
+    heredoc_strip: bool | None = None
+    index = 0
+    size = len(text)
+
+    def flush() -> None:
+        nonlocal word, open_word, only_digits, skip, heredoc_strip
+        if open_word:
+            value = "".join(word)
+            if skip:
+                skip = False
+                if heredoc_strip is not None:
+                    heredocs.append((value, heredoc_strip))
+                    heredoc_strip = None
+            else:
+                current.append(value)
+        word = []
+        open_word = False
+        only_digits = True
+
+    def new_segment() -> None:
+        nonlocal current, skip
+        segments.append([])
+        current = segments[-1]
+        skip = False
+
+    def add(chunk: str, digits: bool = False) -> None:
+        nonlocal open_word, only_digits
+        word.append(chunk)
+        open_word = True
+        only_digits = only_digits and digits
+
+    while index < size:
+        char = text[index]
+        if char == "\n":
+            flush()
+            new_segment()
+            index += 1
+            for delimiter, strip in heredocs:
+                while index < size:
+                    end = text.find("\n", index)
+                    line = text[index:size if end < 0 else end].rstrip("\r")
+                    index = size if end < 0 else end + 1
+                    if (line.lstrip("\t") if strip else line) == delimiter:
+                        break
+            heredocs.clear()
+        elif char in " \t\r":
+            flush()
+            index += 1
+        elif char == "\\":
+            if text[index + 1:index + 2] != "\n":
+                add(text[index + 1:index + 2])
+            index += 2
+        elif char == "'":
+            end = text.find("'", index + 1)
+            end = size if end < 0 else end
+            add(text[index + 1:end])
+            index = end + 1
+        elif char == '"':
+            cursor = index + 1
+            chunk: list[str] = []
+            while cursor < size and text[cursor] != '"':
+                if text[cursor] == "\\" and cursor + 1 < size:
+                    cursor += 1
+                chunk.append(text[cursor])
+                cursor += 1
+            add("".join(chunk))
+            index = cursor + 1
+        elif char == "#" and not open_word:
+            end = text.find("\n", index)
+            index = size if end < 0 else end
+        elif text.startswith("$((", index):
+            end = text.find("))", index)
+            add("$")
+            index = size if end < 0 else end + 2
+        elif text.startswith(("$(", "<(", ">("), index):
+            flush()
+            stack.append(("sub", current))
+            new_segment()
+            index += 2
+        elif char == "`":
+            flush()
+            if stack and stack[-1][0] == "tick":
+                outer = stack.pop()[1]
+                current = current if outer is None else outer
+                skip = False
+            else:
+                stack.append(("tick", current))
+                new_segment()
+            index += 1
+        elif char == "(":
+            flush()
+            stack.append(("group", None))
+            new_segment()
+            index += 1
+        elif char == ")":
+            flush()
+            kind, outer = stack.pop() if stack else ("group", None)
+            if kind == "sub" and outer is not None:
+                current = outer
+                skip = False
+            else:
+                new_segment()
+            index += 1
+        elif char == ";":
+            flush()
+            new_segment()
+            index += 1
+        elif char == "|":
+            flush()
+            new_segment()
+            index += 2 if text[index + 1:index + 2] in ("|", "&") else 1
+        elif char == "&" and text[index + 1:index + 2] != ">":
+            flush()
+            new_segment()
+            index += 2 if text[index + 1:index + 2] == "&" else 1
+        elif char in "<>&":
+            if open_word and only_digits:
+                word = []
+                open_word = False
+                only_digits = True
+            else:
+                flush()
+            if char == "&":
+                width = 3 if text.startswith("&>>", index) else 2
+            elif char == "<" and text.startswith("<<<", index):
+                width = 3
+            elif char == "<" and text.startswith("<<-", index):
+                width = 3
+                heredoc_strip = True
+            elif char == "<" and text.startswith("<<", index):
+                width = 2
+                heredoc_strip = False
+            elif text[index + 1:index + 2] in ("&", ">", "|") or (
+                char == "<" and text[index + 1:index + 2] == ">"
+            ):
+                width = 2
+            else:
+                width = 1
+            skip = True
+            index += width
+        else:
+            add(char, char.isdigit())
+            index += 1
+    flush()
+    return [segment for segment in segments if segment]
+
+
+def digest_strip_prefix(tokens: list[str]) -> list[str]:
+    tokens = list(tokens)
+    while tokens:
+        word = tokens[0]
+        name = Path(word).name
+        if DIGEST_ASSIGN_RE.match(word) or name in DIGEST_PASSTHROUGH:
+            tokens.pop(0)
+        elif name in DIGEST_WRAPPERS:
+            tokens.pop(0)
+            takes = DIGEST_WRAPPER_OPTION_ARGS.get(name, ())
+            while tokens and tokens[0].startswith("-") and tokens[0] != "-":
+                option = tokens.pop(0)
+                if option == "--":
+                    break
+                if option in takes and tokens:
+                    tokens.pop(0)
+            if name == "timeout" and tokens:
+                tokens.pop(0)
+        else:
+            break
+    return tokens
+
+
+def digest_command_heads(command: Any) -> tuple[list[str], int]:
+    if isinstance(command, list):
+        argv = [item for item in command if isinstance(item, str)]
+        if argv and Path(argv[0]).name in DIGEST_SHELLS:
+            for index, item in enumerate(argv[1:], 1):
+                if item.startswith("-") and item.endswith("c") and index + 1 < len(argv):
+                    command = argv[index + 1]
+                    break
+            else:
+                return [], 0
+        else:
+            return digest_segment_heads([argv])
+    if not isinstance(command, str):
+        return [], 0
+    return digest_segment_heads(digest_split_command(command[:DIGEST_SCAN_CHARS]))
+
+
+def digest_segment_heads(segments: list[list[str]]) -> tuple[list[str], int]:
+    heads: list[str] = []
+    unparsed = 0
+    for tokens in segments:
+        tokens = digest_strip_prefix(tokens)
+        if not tokens:
+            continue
+        name = Path(tokens[0]).name
+        if name in DIGEST_DROPPED_HEADS:
+            continue
+        if not DIGEST_HEAD_RE.fullmatch(name) or digest_is_sensitive(
+            name, entropy_runs=False
+        ):
+            unparsed += 1
+            continue
+        head = name
+        if (
+            name in DIGEST_SUBCOMMAND_HOSTS
+            and len(tokens) > 1
+            and DIGEST_SUBCOMMAND_RE.fullmatch(tokens[1])
+        ):
+            head = f"{name} {tokens[1]}"
+        heads.append(head)
+    return heads, unparsed
+
+
+class DigestAccumulator:
+    def __init__(self) -> None:
+        self.agent = ""
+        self.session = ""
+        self.cwd = ""
+        self.first_ts = ""
+        self.last_ts = ""
+        self.turns = 0
+        self.first_prompt: str | None = None
+        self.last_reply: str | None = None
+        self.tools: dict[str, int] = {}
+        self.agents: dict[str, int] = {}
+        self.heads: dict[str, int] = {}
+        self.edited: dict[str, None] = {}
+        self.read: dict[str, None] = {}
+        self.malformed = 0
+        self.unparsed = 0
+        self.skipped_long = 0
+        self.truncated = False
+        self.deadline: float | None = None
+        self.expired = False
+        self.bytes_read = 0
+        self.files = 0
+
+    def stamp(self, value: Any) -> None:
+        if isinstance(value, str) and DIGEST_TIMESTAMP_RE.fullmatch(value):
+            self.first_ts = min(self.first_ts, value) if self.first_ts else value
+            self.last_ts = max(self.last_ts, value)
+
+    def tool(self, name: Any) -> None:
+        key = digest_safe_name(name)
+        if key in self.tools or len(self.tools) < DIGEST_MAX_TOOL_NAMES:
+            self.tools[key] = self.tools.get(key, 0) + 1
+
+    def command(self, command: Any) -> None:
+        heads, unparsed = digest_command_heads(command)
+        self.unparsed += unparsed
+        for head in heads:
+            if head in self.heads or len(self.heads) < DIGEST_MAX_TOOL_NAMES * 4:
+                self.heads[head] = self.heads.get(head, 0) + 1
+
+    def path(self, bucket: dict[str, None], value: Any) -> None:
+        if isinstance(value, str) and value and len(value) <= 1000:
+            bucket.setdefault(value, None)
+
+
+def digest_now() -> float:
+    return time.monotonic()
+
+
+def digest_lines(path: Path, acc: DigestAccumulator, needles: tuple[bytes, ...] | None):
+    try:
+        handle = path.open("rb")
+    except OSError:
+        return
+    with handle:
+        while True:
+            if acc.deadline is not None and digest_now() > acc.deadline:
+                acc.expired = True
+                return
+            remaining = DIGEST_MAX_BYTES - acc.bytes_read
+            limit = min(DIGEST_MAX_LINE_BYTES, remaining)
+            if limit <= 0:
+                acc.truncated = True
+                return
+            line = handle.readline(limit + 1)
+            if not line:
+                return
+            acc.bytes_read += len(line)
+            if len(line) > limit:
+                if limit == remaining:
+                    acc.truncated = True
+                    return
+                acc.skipped_long += 1
+                while not line.endswith(b"\n"):
+                    chunk = min(DIGEST_MAX_LINE_BYTES, DIGEST_MAX_BYTES - acc.bytes_read)
+                    if chunk <= 0:
+                        acc.truncated = True
+                        return
+                    line = handle.readline(chunk)
+                    if not line:
+                        return
+                    acc.bytes_read += len(line)
+                continue
+            if not line.strip():
+                continue
+            if needles is not None and not any(n in line for n in needles):
+                stripped = line.strip()
+                if not (stripped.startswith(b"{") and stripped.endswith(b"}")):
+                    acc.malformed += 1
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                acc.malformed += 1
+                continue
+            if isinstance(record, dict):
+                yield record
+            else:
+                acc.malformed += 1
+
+
+def digest_detect_format(path: Path) -> str | None:
+    probe = DigestAccumulator()
+    for count, record in enumerate(digest_lines(path, probe, None)):
+        if isinstance(record.get("payload"), dict) and record.get("type") in {
+            "session_meta", "event_msg", "response_item", "turn_context",
+        }:
+            return "codex"
+        if record.get("type") in {"user", "assistant"} and isinstance(
+            record.get("message"), dict
+        ):
+            return "claude"
+        if count >= 50:
+            break
+    return None
+
+
+def digest_text_blocks(content: Any, kinds: set[str]) -> str:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts = [
+        block["text"]
+        for block in content
+        if isinstance(block, dict)
+        and isinstance(block.get("text"), str)
+        and str(block.get("type", "")).casefold() in kinds
+    ]
+    return "\n".join(parts)
+
+
+def digest_claude_file(path: Path, acc: DigestAccumulator, *, sidechain: bool) -> None:
+    for record in digest_lines(path, acc, (b'"user"', b'"assistant"')):
+        kind = record.get("type")
+        if kind not in {"user", "assistant"}:
+            continue
+        if record.get("isMeta") is True:
+            continue
+        if record.get("isSidechain") is True and not sidechain:
+            continue
+        message = record.get("message")
+        if not isinstance(message, dict):
+            continue
+        if not sidechain:
+            acc.stamp(record.get("timestamp"))
+            if not acc.cwd and isinstance(record.get("cwd"), str):
+                acc.cwd = record["cwd"]
+            if not acc.session and isinstance(record.get("sessionId"), str):
+                acc.session = record["sessionId"]
+        content = message.get("content")
+        if kind == "user":
+            if sidechain:
+                continue
+            text = digest_text_blocks(content, {"text"})
+            if isinstance(content, list) and not text:
+                continue
+            if not DIGEST_WRAPPER_RE.sub("", DIGEST_REMINDER_RE.sub("", text)).strip():
+                continue
+            acc.turns += 1
+            if acc.first_prompt is None:
+                acc.first_prompt = digest_free_text(text, strip_reminders=True)
+            continue
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text" and not sidechain:
+                reply = str(block.get("text", ""))
+                if reply.strip():
+                    acc.last_reply = reply[:DIGEST_SCAN_CHARS]
+            elif block.get("type") == "tool_use":
+                digest_claude_tool(acc, block)
+
+
+def digest_claude_tool(acc: DigestAccumulator, block: dict[str, Any]) -> None:
+    name = block.get("name")
+    acc.tool(name)
+    tool_input = block.get("input")
+    if not isinstance(tool_input, dict):
+        return
+    if name == "Bash":
+        acc.command(tool_input.get("command"))
+    elif name in DIGEST_CLAUDE_EDIT_TOOLS:
+        acc.path(acc.edited, tool_input.get("file_path"))
+    elif name == "NotebookEdit":
+        acc.path(acc.edited, tool_input.get("notebook_path"))
+    elif name == "Read":
+        acc.path(acc.read, tool_input.get("file_path"))
+    elif name == "Agent":
+        kind = digest_safe_name(tool_input.get("subagent_type"))
+        acc.agents[kind] = acc.agents.get(kind, 0) + 1
+
+
+def digest_codex_file(path: Path, acc: DigestAccumulator) -> None:
+    for record in digest_lines(
+        path, acc, (b'"item_completed"', b'"session_meta"', b'"task_complete"')
+    ):
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        kind = record.get("type")
+        acc.stamp(record.get("timestamp"))
+        if kind == "session_meta":
+            if not acc.session and isinstance(payload.get("id"), str):
+                acc.session = payload["id"]
+            if not acc.cwd and isinstance(payload.get("cwd"), str):
+                acc.cwd = payload["cwd"]
+            continue
+        if kind != "event_msg":
+            continue
+        if payload.get("type") == "task_complete":
+            message = payload.get("last_agent_message")
+            if isinstance(message, str) and message.strip():
+                acc.last_reply = message[:DIGEST_SCAN_CHARS]
+            continue
+        item = payload.get("item")
+        if payload.get("type") != "item_completed" or not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        if item_type == "UserMessage":
+            acc.turns += 1
+            if acc.first_prompt is None:
+                acc.first_prompt = digest_free_text(
+                    digest_text_blocks(item.get("content"), {"text"}),
+                    strip_reminders=True,
+                )
+        elif item_type == "AgentMessage":
+            reply = digest_text_blocks(item.get("content"), {"text"})
+            if reply.strip():
+                acc.last_reply = reply[:DIGEST_SCAN_CHARS]
+        elif item_type in DIGEST_CODEX_TOOL_ITEMS:
+            acc.tool(item_type)
+            if item_type == "CommandExecution":
+                acc.command(item.get("command"))
+            elif item_type == "FileChange" and isinstance(item.get("changes"), dict):
+                for changed in item["changes"]:
+                    acc.path(acc.edited, changed)
+
+
+def digest_transcript(path: Path, deadline: float | None = None) -> dict[str, Any] | None:
+    agent = digest_detect_format(path)
+    if agent is None:
+        return None
+    acc = DigestAccumulator()
+    acc.deadline = deadline
+    acc.agent = agent
+    acc.files = 1
+    if agent == "codex":
+        digest_codex_file(path, acc)
+    else:
+        digest_claude_file(path, acc, sidechain=False)
+        subagents = path.with_suffix("") / "subagents"
+        try:
+            members = sorted(subagents.glob("*.jsonl"))[:DIGEST_MAX_SUBAGENT_FILES]
+        except OSError:
+            members = []
+        for member in members:
+            acc.files += 1
+            digest_claude_file(member, acc, sidechain=True)
+    if acc.expired:
+        raise TimeoutError("digest wall-clock budget exhausted")
+    if not acc.session:
+        acc.session = path.stem
+    return digest_payload(acc, path)
+
+
+def digest_display_path(value: str, cwd: str) -> str:
+    home = Path.home()
+    target = Path(value)
+    if not target.is_absolute():
+        return value
+    for base, prefix in ((Path(cwd) if cwd else None, ""), (home, "~/")):
+        if base is None:
+            continue
+        try:
+            return prefix + target.relative_to(base).as_posix()
+        except ValueError:
+            continue
+    return value
+
+
+def digest_paths(bucket: dict[str, None], cwd: str) -> tuple[list[str], int]:
+    shown: list[str] = []
+    for value in bucket:
+        text = digest_display_path(value, cwd)
+        if digest_is_sensitive(text, entropy_runs=False):
+            continue
+        shown.append(text.replace("[[", "[ [").replace("]]", "] ]"))
+    return shown[:DIGEST_MAX_LIST], max(0, len(shown) - DIGEST_MAX_LIST)
+
+
+def digest_short_session(value: str) -> str:
+    return re.sub(r"[^0-9A-Za-z-]", "", value)[:8] or "unknown"
+
+
+def digest_payload(acc: DigestAccumulator, path: Path) -> dict[str, Any]:
+    session = digest_short_session(acc.session)
+    cwd = digest_display_path(acc.cwd, "") if acc.cwd else ""
+    cwd = cwd.replace("[[", "[ [").replace("]]", "] ]")
+    edited, edited_more = digest_paths(acc.edited, acc.cwd)
+    read, read_more = digest_paths(acc.read, acc.cwd)
+    ordered_heads = sorted(acc.heads.items(), key=lambda pair: (-pair[1], pair[0]))
+    return {
+        "agent": acc.agent,
+        "session": session,
+        "start": acc.first_ts,
+        "end": acc.last_ts,
+        "cwd": cwd,
+        "raw_cwd": acc.cwd,
+        "turns": acc.turns,
+        "tools": dict(sorted(acc.tools.items())),
+        "subagents": dict(sorted(acc.agents.items())),
+        "commands": dict(ordered_heads[:DIGEST_MAX_LIST]),
+        "commands_more": max(0, len(ordered_heads) - DIGEST_MAX_LIST),
+        "edited": edited,
+        "edited_more": edited_more,
+        "read": read,
+        "read_more": read_more,
+        "first_prompt": acc.first_prompt,
+        "last_reply": digest_free_text(acc.last_reply) if acc.last_reply else None,
+        "malformed_lines": acc.malformed,
+        "unparsed_commands": acc.unparsed,
+        "skipped_long_lines": acc.skipped_long,
+        "truncated": acc.truncated,
+        "files": acc.files,
+        "mtime": path.stat().st_mtime if path.exists() else 0.0,
+    }
+
+
+def digest_markdown(data: dict[str, Any], project: str | None) -> str:
+    start = data["start"]
+    created = start[:10] if start else dt.date.fromtimestamp(data["mtime"]).isoformat()
+    updated = (data["end"] or start)[:10] or created
+    lines = [
+        "---",
+        "type: session-digest",
+        "origin: transcript",
+        f"agent: {data['agent']}",
+        f"project: {json.dumps(project or 'unknown')}",
+        f"session: {data['session']}",
+        f"created: {created}",
+        f"updated: {updated}",
+        "verified: false",
+        "tags: [session-digest]",
+        "---",
+        "",
+        f"# Session digest {data['agent']} {data['session']}",
+        "",
+        "Deterministic outline recovered from a transcript; not reviewed.",
+        "",
+        f"- Start: {start or 'unknown'}",
+        f"- End: {data['end'] or 'unknown'}",
+        f"- Working directory: {data['cwd'] or 'unknown'}",
+        f"- Turns: {data['turns']}",
+    ]
+    if data["truncated"]:
+        lines.append(f"- Transcript truncated at {DIGEST_MAX_BYTES} bytes")
+    if data["malformed_lines"]:
+        lines.append(f"- Malformed lines: {data['malformed_lines']}")
+    if data["skipped_long_lines"]:
+        lines.append(f"- Skipped oversize lines: {data['skipped_long_lines']}")
+    if data["unparsed_commands"]:
+        lines.append(f"- Unparsed command segments: {data['unparsed_commands']}")
+
+    def section(title: str, rows: list[str], more: int = 0) -> None:
+        if not rows:
+            return
+        lines.extend(["", f"## {title}", ""])
+        lines.extend(f"- {row}" for row in rows)
+        if more:
+            lines.append(f"- … {more} more")
+
+    section("Tools", [f"{name}: {count}" for name, count in data["tools"].items()])
+    section("Subagents", [f"{name}: {count}" for name, count in data["subagents"].items()])
+    section(
+        "Command heads",
+        [f"`{name}`: {count}" for name, count in data["commands"].items()],
+        data["commands_more"],
+    )
+    section("Files edited", [f"`{p}`" for p in data["edited"]], data["edited_more"])
+    section("Files read", [f"`{p}`" for p in data["read"]], data["read_more"])
+    for title, key in (("First prompt", "first_prompt"), ("Last reply", "last_reply")):
+        if data[key]:
+            lines.extend(["", f"## {title}", "", f"> {data[key]}"])
+    return "\n".join(lines) + "\n"
+
+
+def digest_claude_root() -> Path:
+    override = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(override).expanduser() if override else Path.home() / ".claude"
+
+
+def digest_codex_root() -> Path:
+    override = os.environ.get("CODEX_HOME")
+    return Path(override).expanduser() if override else Path.home() / ".codex"
+
+
+def digest_codex_meta(path: Path) -> tuple[str | None, str | None]:
+    probe = DigestAccumulator()
+    for count, record in enumerate(digest_lines(path, probe, None)):
+        payload = record.get("payload")
+        if record.get("type") == "session_meta" and isinstance(payload, dict):
+            session = payload.get("id")
+            cwd = payload.get("cwd")
+            return (
+                session if isinstance(session, str) else None,
+                cwd if isinstance(cwd, str) else None,
+            )
+        if count >= 5:
+            break
+    return None, None
+
+
+def digest_recent_paths(cwd: Path, count: int) -> list[Path]:
+    found: list[Path] = []
+    encoded = re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
+    claude_dir = digest_claude_root() / "projects" / encoded
+    try:
+        found.extend(p for p in claude_dir.glob("*.jsonl") if p.is_file())
+    except OSError:
+        pass
+    sessions = digest_codex_root() / "sessions"
+    try:
+        candidates = sorted(
+            (p for p in sessions.glob("*/*/*/*.jsonl") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:DIGEST_CODEX_SCAN_FILES]
+    except OSError:
+        candidates = []
+    for candidate in candidates:
+        if digest_codex_meta(candidate)[1] == str(cwd):
+            found.append(candidate)
+    found.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return found[:count]
+
+
+def digest_write(config: dict[str, Any], data: dict[str, Any], body: str) -> str:
+    vault = config["vault"]
+    project = session_project(vault, data["raw_cwd"])
+    if project is None:
+        return "skipped: no matching project folder in the vault"
+    start = data["start"]
+    day = start[:10] if start else dt.date.fromtimestamp(data["mtime"]).isoformat()
+    target = (
+        vault / "projects" / project / "journal" / "auto"
+        / f"{day}-{data['agent']}-{data['session']}.md"
+    )
+    vault_real = vault.resolve()
+    if not target.parent.parent.parent.resolve().is_relative_to(vault_real):
+        return "skipped: project folder resolves outside the vault"
+    if target.exists():
+        return f"exists: {target}"
+    if target.parent.is_symlink():
+        return "skipped: auto folder is a symlink"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_text(body, encoding="utf-8")
+        try:
+            os.link(temporary, target)
+        except FileExistsError:
+            return f"exists: {target}"
+    finally:
+        temporary.unlink(missing_ok=True)
+    return f"written: {target}"
+
+
+def digest_state_path(config_file: Path) -> Path:
+    return config_file.with_name(f"{config_file.stem}.digest-state.json")
+
+
+def digest_state_load(path: Path, now: float) -> dict[str, float]:
+    try:
+        if path.stat().st_size > DIGEST_STATE_MAX_BYTES:
+            return {}
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        skipped = raw["skipped"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    if not isinstance(skipped, dict):
+        return {}
+    cutoff = now - DIGEST_PENDING_MAX_AGE_SECONDS
+    kept = {
+        key: float(value)
+        for key, value in skipped.items()
+        if isinstance(key, str)
+        and len(key) <= 120
+        and isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and value >= cutoff
+    }
+    newest = sorted(kept.items(), key=lambda pair: -pair[1])[:DIGEST_STATE_MAX_ENTRIES]
+    return dict(newest)
+
+
+def digest_state_save(path: Path, skipped: dict[str, float]) -> None:
+    newest = sorted(skipped.items(), key=lambda pair: -pair[1])[:DIGEST_STATE_MAX_ENTRIES]
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_text(
+            json.dumps({"version": 1, "skipped": dict(newest)}, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        os.replace(temporary, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            temporary.unlink()
+
+
+def digest_pending_candidates(cwd: Path, now: float) -> list[tuple[float, str, Path]]:
+    found: list[tuple[float, str, Path]] = []
+    oldest = now - DIGEST_PENDING_MAX_AGE_SECONDS
+    newest = now - DIGEST_PENDING_IDLE_SECONDS
+    encoded = re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
+    pools = (
+        ("claude", (digest_claude_root() / "projects" / encoded).glob("*.jsonl")),
+        ("codex", (digest_codex_root() / "sessions").glob("*/*/*/*.jsonl")),
+    )
+    for agent, paths in pools:
+        try:
+            for path in paths:
+                try:
+                    if not path.is_file():
+                        continue
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    continue
+                if oldest <= mtime <= newest:
+                    found.append((mtime, agent, path))
+        except OSError:
+            continue
+    found.sort(key=lambda item: -item[0])
+    codex = 0
+    limited: list[tuple[float, str, Path]] = []
+    for item in found:
+        if item[1] == "codex":
+            codex += 1
+            if codex > DIGEST_CODEX_SCAN_FILES:
+                continue
+        limited.append(item)
+    return limited
+
+
+def digest_pending_run(
+    config: dict[str, Any],
+    config_file: Path,
+    cwd: Path,
+    project: str,
+    exclude: str | None,
+    deadline: float,
+) -> None:
+    now = time.time()
+    state_file = digest_state_path(config_file)
+    state = digest_state_load(state_file, now)
+    auto_dir = config["vault"] / "projects" / project / "journal" / "auto"
+    processed = 0
+    dirty = False
+    try:
+        for mtime, agent, path in digest_pending_candidates(cwd, now):
+            if processed >= DIGEST_PENDING_LIMIT or digest_now() >= deadline:
+                break
+            if agent == "codex":
+                identity, recorded_cwd = digest_codex_meta(path)
+                if recorded_cwd != str(cwd) or identity is None:
+                    continue
+            else:
+                identity = path.stem
+            if exclude and (identity == exclude or path.stem.endswith(exclude)):
+                continue
+            short = digest_short_session(identity)
+            key = f"{agent}-{short}"
+            try:
+                if next(auto_dir.glob(f"*-{key}.md"), None) is not None:
+                    continue
+            except OSError:
+                continue
+            if state.get(key, -1.0) >= mtime:
+                continue
+            processed += 1
+            try:
+                data = digest_transcript(path, deadline)
+            except TimeoutError:
+                break
+            if data is None or data["turns"] < 2 or not data["tools"]:
+                state[key] = mtime
+                dirty = True
+                continue
+            if not data["raw_cwd"]:
+                data["raw_cwd"] = str(cwd)
+            result = digest_write(config, data, digest_markdown(data, project))
+            if result.startswith("skipped"):
+                state[key] = mtime
+                dirty = True
+    finally:
+        if dirty:
+            digest_state_save(state_file, state)
+
+
+def digest_pending(cwd_text: str, exclude: str | None) -> int:
+    try:
+        config, config_file = load_config()
+    except ConfigurationError:
+        return 0
+    project = session_project(config["vault"], cwd_text)
+    if project is None:
+        return 0
+    deadline = digest_now() + DIGEST_PENDING_BUDGET_SECONDS
+    lock_path = config_file.with_name(f"{config_file.stem}.digest.lock")
+    try:
+        with process_lock(lock_path, 0.0, "another digest run is in progress"):
+            digest_pending_run(
+                config, config_file, Path(cwd_text), project, exclude, deadline
+            )
+    except (CommitDeferred, OSError):
+        pass
+    return 0
+
+
+def digest(session: Path | None, recent: int | None, write: bool) -> int:
+    if session is not None:
+        paths = [session.expanduser()]
+    else:
+        paths = digest_recent_paths(Path.cwd(), max(1, recent or 1))
+        if not paths:
+            print("digest: no transcripts found for this directory", file=sys.stderr)
+            return 1
+    config: dict[str, Any] | None = None
+    try:
+        config, _ = load_config()
+    except ConfigurationError as exc:
+        if write:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+    status = 0
+    for path in paths:
+        if not path.is_file():
+            print(f"digest: not a file: {path.name}", file=sys.stderr)
+            status = 1
+            continue
+        data = digest_transcript(path)
+        if data is None:
+            print(f"digest: unrecognised transcript format: {path.name}", file=sys.stderr)
+            status = 1
+            continue
+        project = session_project(config["vault"], data["raw_cwd"]) if config else None
+        body = digest_markdown(data, project)
+        if write and config is not None:
+            print(digest_write(config, data, body))
+        else:
+            sys.stdout.write(body)
+    return status
 
 
 def parse_args() -> argparse.Namespace:
@@ -4853,6 +6470,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Include private or restricted records only within an explicit narrow scope",
     )
+    recall_parser.add_argument(
+        "--include-digests",
+        action="store_true",
+        help="Include unreviewed session-digest notes",
+    )
     evaluate_parser = subparsers.add_parser(
         "evaluate",
         help="Run a read-only local recall-contract evaluation",
@@ -4864,6 +6486,30 @@ def parse_args() -> argparse.Namespace:
         help="Run a bounded read-only governance and routing audit",
     )
     audit_parser.add_argument("--json", action="store_true", dest="as_json")
+    lint_parser = subparsers.add_parser(
+        "lint",
+        help="Run a read-only vault-hygiene report separate from the governance audit",
+    )
+    lint_parser.add_argument("--json", action="store_true", dest="as_json")
+    lint_parser.add_argument(
+        "--inbox-days", type=int, default=DEFAULT_LINT_INBOX_DAYS, metavar="N"
+    )
+    lint_parser.add_argument(
+        "--capsule-days", type=int, default=DEFAULT_LINT_CAPSULE_DAYS, metavar="N"
+    )
+    digest_parser = subparsers.add_parser(
+        "digest",
+        help="Print or write a deterministic outline of an agent transcript",
+    )
+    digest_source = digest_parser.add_mutually_exclusive_group(required=True)
+    digest_source.add_argument("--session", type=Path, metavar="PATH")
+    digest_source.add_argument(
+        "--recent", nargs="?", type=int, const=1, metavar="N"
+    )
+    digest_source.add_argument("--pending", action="store_true")
+    digest_parser.add_argument("--write", action="store_true")
+    digest_parser.add_argument("--cwd")
+    digest_parser.add_argument("--exclude-session")
     refresh_parser = subparsers.add_parser(
         "refresh-index", help="Refresh the optional QMD retrieval index"
     )
@@ -4901,11 +6547,18 @@ def main() -> int:
             provider=args.provider,
             scope=args.scope,
             include_sensitive=args.include_sensitive,
+            include_digests=args.include_digests,
         )
     if args.command == "evaluate":
         return evaluate_recall(args.fixture, args.as_json)
     if args.command == "audit":
         return audit(args.as_json)
+    if args.command == "lint":
+        return lint(args.as_json, args.inbox_days, args.capsule_days)
+    if args.command == "digest":
+        if args.pending:
+            return digest_pending(args.cwd or os.getcwd(), args.exclude_session)
+        return digest(args.session, args.recent, args.write)
     if args.command == "refresh-index":
         return qmd_refresh(args.embed)
     if args.command == "providers":
