@@ -513,6 +513,7 @@ class SettingsFragment(unittest.TestCase):
                     edges,
                     {
                         "hooks/f17-ticket-keys.sh",
+                        "hooks/guard-desk-kill.py",
                         "hooks/ticket-key-guard.sh",
                         "scripts/obsidian_memory.py",
                         "statusline.py",

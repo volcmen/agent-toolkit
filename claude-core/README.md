@@ -11,7 +11,7 @@ validation, rendering, installation, verification, and removal under `~/.claude`
 | --- | --- | --- |
 | `CLAUDE.md`, `chrome-cdp.md` | same name | file symlink |
 | `rules/{waiting,code-style}.md` | `rules/<name>` | file symlink |
-| `hooks/f17-{ticket-keys,comment-count}.sh`, `hooks/guard-red-write.py` | `hooks/<name>` | file symlink |
+| `hooks/f17-{ticket-keys,comment-count}.sh`, `hooks/guard-red-write.py`, `hooks/guard-desk-kill.py` | `hooks/<name>` | file symlink |
 | `scripts/verify-run.py`, `scripts/test-quality-scan.py` | `scripts/<name>` | file symlink |
 | `statusline.py`, `keybindings.json` | same name | file symlink |
 | `skills/engineering/`, `skills/mr-preflight/`, `skills/review-retro/` | `skills/<name>` | directory symlink |
