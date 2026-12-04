@@ -282,9 +282,9 @@ class Lifecycle(unittest.TestCase):
             root, home = build_fixture(Path(tmp))
             with patched(root, home, Path(tmp) / "backups"):
                 quiet(manage.cmd_install, None)
-                (root / "chrome-cdp.md").unlink()
+                (root / "keybindings.json").unlink()
                 problems = manage.live_problems()
-        self.assertIn(f"{home / 'chrome-cdp.md'}: dangling, expected symlink -> {root / 'chrome-cdp.md'}", problems)
+        self.assertIn(f"{home / 'keybindings.json'}: dangling, expected symlink -> {root / 'keybindings.json'}", problems)
 
     def test_install_backs_up_a_conflicting_regular_file_and_foreign_link(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -615,12 +615,12 @@ class MergedLifecycle(unittest.TestCase):
                 (agents / "Explore.md").unlink()
                 (agents / "reviewer.md").unlink()
                 (agents / "reviewer.md").symlink_to(root / "agents" / "rendered" / "reviewer.md")
-                (home / "chrome-cdp.md").unlink()
+                (home / "keybindings.json").unlink()
                 code, output = quiet(manage.cmd_status, None)
             self.assertEqual(code, 1)
             for name in ("worker.md", "Explore.md", "reviewer.md"):
                 self.assertIn(f"{agents / name}: missing, stale, or not a regular-file copy", output)
-            self.assertIn(f"{home / 'chrome-cdp.md'}: missing, expected symlink", output)
+            self.assertIn(f"{home / 'keybindings.json'}: missing, expected symlink", output)
 
     def test_render_check_detects_changed_and_stale_files_without_writing(self) -> None:
         with TemporaryDirectory() as tmp:

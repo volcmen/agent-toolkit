@@ -1,20 +1,20 @@
 # claude-core
 
 The version-controlled source of David's personal Claude Code configuration:
-the compact always-on core, rules, engineering and review skills, hooks,
-browser reference, and three specialist agents. One lifecycle CLI owns
+the compact always-on core, rules, engineering, review and live-browser
+skills, hooks, and three specialist agents. One lifecycle CLI owns
 validation, rendering, installation, verification, and removal under `~/.claude`.
 
 ## Install model
 
 | Source | Destination (under `~/.claude` unless noted) | Mechanism |
 | --- | --- | --- |
-| `CLAUDE.md`, `chrome-cdp.md` | same name | file symlink |
+| `CLAUDE.md` | same name | file symlink |
 | `rules/{waiting,code-style}.md` | `rules/<name>` | file symlink |
 | `hooks/f17-{ticket-keys,comment-count}.sh`, `hooks/guard-red-write.py`, `hooks/guard-desk-kill.py` | `hooks/<name>` | file symlink |
 | `scripts/verify-run.py`, `scripts/test-quality-scan.py` | `scripts/<name>` | file symlink |
 | `statusline.py`, `keybindings.json` | same name | file symlink |
-| `skills/engineering/`, `skills/mr-preflight/`, `skills/review-retro/` | `skills/<name>` | directory symlink |
+| `skills/engineering/`, `skills/mr-preflight/`, `skills/review-retro/`, `skills/live-browser/` | `skills/<name>` | directory symlink |
 | `../wiki/plugins/obsidian-memory/skills/{obsidian-memory,global-memory}/` | `skills/<name>` | directory symlink |
 | `../codex-pair/.../skills/codex-pair/`, `../chatgpt-consult/.../skills/chatgpt-consult/`, | `skills/<name>` | directory symlink |
 | `../wiki/plugins/obsidian-memory/scripts/obsidian_memory.py`, `.../rules/obsidian-vault.md` | `scripts/`, `rules/<name>` | file symlink |

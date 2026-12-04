@@ -24,7 +24,6 @@ OWNED_SETTINGS_KEYS = ("hooks", "statusLine", "attribution")
 
 MANAGED_FILES = (
     "CLAUDE.md",
-    "chrome-cdp.md",
     "statusline.py",
     "keybindings.json",
     "rules/waiting.md",
@@ -41,6 +40,7 @@ MANAGED_DIRECTORIES = (
     "skills/engineering",
     "skills/mr-preflight",
     "skills/review-retro",
+    "skills/live-browser",
 )
 WORKSPACE_MANAGED = (
     ("wiki/plugins/obsidian-memory/skills/obsidian-memory", "skills/obsidian-memory"),
@@ -86,6 +86,7 @@ REQUIRED_DIRECTORY_FILES = {
         "failure-modes-history.md",
     ),
     "skills/review-retro": ("SKILL.md",),
+    "skills/live-browser": ("SKILL.md", "agents/openai.yaml", "scripts/lb", "scripts/lb.mjs"),
     **{source: ("SKILL.md",) for source in sorted(WORKSPACE_DIRECTORIES)},
 }
 EXECUTABLES = (
@@ -98,6 +99,7 @@ EXECUTABLES = (
     "skills/mr-preflight/preflight-triage.sh",
     "skills/mr-preflight/mr-doctor.sh",
     "skills/mr-preflight/bench.sh",
+    "skills/live-browser/scripts/lb",
 )
 MANAGED_DIRECTORY_TARGETS = (
     *MANAGED_DIRECTORIES,

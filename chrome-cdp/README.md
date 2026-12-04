@@ -8,23 +8,15 @@ It uses a persistent, dedicated Chrome profile at `$HOME/chrome-cdp-profile` and
 
 1. Open Spotlight, type **Chrome CDP**, and press Return.
 2. Sign in to websites in that Chrome window once. Those sessions persist in the dedicated profile.
-3. Attach an isolated `agent-browser` session explicitly:
+3. Agents drive it through the `live-browser` skill (`claude-core/skills/live-browser`), which gives each task its own pinned background tab:
 
 ```bash
-agent-browser --session my-task --cdp 9222 get url
-agent-browser --session my-task --cdp 9222 snapshot -i
-agent-browser close --session my-task
+~/.claude/skills/live-browser/scripts/lb doctor
+~/.claude/skills/live-browser/scripts/lb start claude-my-task
+~/.claude/skills/live-browser/scripts/lb stop claude-my-task-<time>
 ```
 
-The equivalent persistent connection form is:
-
-```bash
-agent-browser --session my-task connect 9222
-agent-browser --session my-task snapshot -i
-agent-browser close --session my-task
-```
-
-Closing an attached `agent-browser` session disconnects automation; it does not close the headed Chrome instance. Explicit `--cdp 9222` or `connect 9222` stays the supported path; `--auto-connect` discovery is not relied on.
+Stopping a session closes only the tabs it opened; it does not close the headed Chrome instance.
 
 ## Profile safety
 
@@ -79,7 +71,6 @@ Rollback replaces only `/Applications/Chrome CDP.app`; it does not stop Chrome o
 - **Chrome is missing:** install Google Chrome at `/Applications/Google Chrome.app`.
 - **Profile rejected:** `$HOME/chrome-cdp-profile` must be a real directory owned by the current user. The launcher safely repairs only that directory's mode to `0700`.
 - **Readiness timeout:** inspect the visible Chrome window, then retry. The launcher does not restart a conflicting process.
-- **`--auto-connect` finds nothing:** use `agent-browser --cdp 9222 ...`.
 
 See [validation-2026-08-09.md](docs/validation-2026-08-09.md) for the redacted live result and [review-2026-08-09.md](docs/review-2026-08-09.md) for the implementation review record.
 

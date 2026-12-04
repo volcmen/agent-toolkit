@@ -55,4 +55,4 @@ Project instructions override defaults except under `~/notraffic/`.
 | Ongoing work or handoff | `~/.claude/skills/engineering/references/tracking.md` |
 | Shared systems or publishing | `~/.claude/skills/engineering/references/corporate-systems.md` |
 | Workplace prose | `~/.claude/skills/engineering/references/writing.md` |
-| Browser work | `~/.claude/chrome-cdp.md` |
+| Browser work | `live-browser` skill |

@@ -8,7 +8,7 @@ headed browser.
 ## Automated prerequisites
 
 - [x] `python3 bun-global-tools/sync.py check --deep` verifies Bun-owned
-      `agent-browser` 0.35.1 and its `~/.bun/bin` command path.
+      `agent-browser` 0.45.0 and its `~/.bun/bin` command path.
 - [x] `bun run check` passes; only explicitly opt-in live tests are skipped.
 - [x] `python3 scripts/plugins.py check` passes from `main`.
 - [x] `chatgpt-consult doctor --json` reports the browser-backed required

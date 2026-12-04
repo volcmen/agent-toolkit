@@ -48,7 +48,7 @@ it again. Rejected responses remain in private bounded diagnostics.
 ## Install and sign in
 
 Prerequisites are Bun 1.4.0 or newer, Git, Chrome or Chromium, and a supported
-Codex or Claude CLI. In this workspace, `agent-browser` 0.35.1 is installed and
+Codex or Claude CLI. In this workspace, `agent-browser` 0.45.0 is installed and
 verified through the Bun-global manifest:
 
 ```bash

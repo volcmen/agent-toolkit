@@ -31,7 +31,7 @@
     },
     {
       "name": "agent-browser",
-      "version": "0.35.1",
+      "version": "0.45.0",
       "binaries": [
         "agent-browser"
       ]

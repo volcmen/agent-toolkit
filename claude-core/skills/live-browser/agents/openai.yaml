@@ -1,0 +1,3 @@
+interface:
+  display_name: "Live Browser"
+  short_description: "Use David's signed-in browser in a background tab this task owns"
