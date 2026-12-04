@@ -12,8 +12,9 @@ It uses a persistent, dedicated Chrome profile at `$HOME/chrome-cdp-profile` and
 
 ```bash
 ~/.claude/skills/live-browser/scripts/lb doctor
-~/.claude/skills/live-browser/scripts/lb start claude-my-task
-~/.claude/skills/live-browser/scripts/lb stop claude-my-task-<time>
+~/.claude/skills/live-browser/scripts/lb start claude-my-task   # prints the session name and a `run:` line
+~/.claude/skills/live-browser/scripts/lb x claude-my-task-<id> open https://example.com
+~/.claude/skills/live-browser/scripts/lb stop claude-my-task-<id>
 ```
 
 Stopping a session closes only the tabs it opened; it does not close the headed Chrome instance.
