@@ -8,6 +8,7 @@
   "max_project_summaries": 12,
   "auto_commit": false,
   "auto_digest": false,
+  "auto_refresh_index": false,
   "stop_wait_seconds": 0,
   "commit_paths": [
     "wiki",
@@ -23,6 +24,7 @@
     "daily"
   ],
   "global_memory_root": "wiki/global",
+  "global_owner": "your-name",
   "native_max_files": 2000,
   "native_max_file_chars": 80000,
   "qmd_enabled": false,
@@ -38,5 +40,8 @@
     "obsidian-daily": "daily"
   },
   "max_recall_tokens": 900,
-  "recall_snippet_chars": 280
+  "recall_snippet_chars": 280,
+  "project_paths": {
+    "~/code/example-service": "example"
+  }
 }

@@ -26,6 +26,20 @@
       "any_of_paths": [],
       "forbidden_paths": [],
       "allow_degraded": false
+    },
+    {
+      "id": "no-answer-query",
+      "query": "quantum sourdough kubernetes lullaby",
+      "mode": "fast",
+      "provider": "native",
+      "top": 3,
+      "max_tokens": 900,
+      "expected_paths": [],
+      "any_of_paths": [],
+      "forbidden_paths": [],
+      "allow_degraded": false,
+      "expect_empty": true,
+      "expect_abstain": true
     }
   ]
 }

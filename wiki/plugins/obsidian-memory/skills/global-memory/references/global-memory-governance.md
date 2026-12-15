@@ -159,7 +159,8 @@ Recognized runtime values are exactly:
 
 The ID category must match `category`; `<stable-name>` is 1–80 lowercase ASCII
 letters, digits, underscores, or hyphens and starts with a letter or digit.
-`scope` is `global`, `owner` is `david`, `source` has at least one non-empty
+`scope` is `global`, `owner` is the configured `global_owner` (default
+`david`), `source` has at least one non-empty
 reference, and `observed` is an exact ISO date. A `time_sensitive` record needs
 `valid_until`. Current records retain the existing `verified_by` requirements.
 `assistant_recommended` and `inferred` may use only `candidate` or `proposed`;

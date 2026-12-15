@@ -5,10 +5,15 @@ from __future__ import annotations
 
 import argparse
 import ast
+import importlib.util
+import io
 import json
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+from contextlib import redirect_stdout
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -229,8 +234,120 @@ def validate_hook_document(document: Any) -> None:
                     )
 
 
+def validate_agy_hook_document(document: Any) -> None:
+    require(isinstance(document, dict), "antigravity/hooks.json must contain an object")
+    require(
+        set(document) == {"obsidian-memory"},
+        "antigravity/hooks.json must declare exactly the obsidian-memory hook group",
+    )
+    events = document["obsidian-memory"]
+    require(
+        isinstance(events, dict) and set(events) == {"SessionStart", "Stop"},
+        "antigravity/hooks.json must declare SessionStart and Stop",
+    )
+    expected = {
+        "SessionStart": 'python3 "./scripts/obsidian_memory.py" session-start --agent agy',
+        "Stop": 'python3 "./scripts/obsidian_memory.py" stop --agent agy',
+    }
+    for event, handlers in events.items():
+        require(
+            isinstance(handlers, list) and len(handlers) == 1,
+            f"antigravity {event} must define one flat handler",
+        )
+        handler = handlers[0]
+        require(isinstance(handler, dict), f"antigravity {event} handler must be an object")
+        require(handler.get("type") == "command", f"antigravity {event} handler must be command")
+        require(
+            isinstance(handler.get("timeout"), int) and handler["timeout"] > 0,
+            f"antigravity {event} timeout must be positive",
+        )
+        require(
+            handler.get("command") == expected[event],
+            f"antigravity {event} command is not canonical",
+        )
+
+
+def validate_agy_mcp_document(document: Any) -> None:
+    require(isinstance(document, dict), "antigravity/mcp_config.json must contain an object")
+    expected = {
+        "mcpServers": {
+            "mem": {
+                "command": "python3",
+                "args": ["${PLUGIN_ROOT}/scripts/obsidian_memory.py", "mcp"],
+            }
+        }
+    }
+    require(
+        document == expected,
+        "antigravity/mcp_config.json does not match the canonical stdio MCP configuration",
+    )
+
+
 def validate_hooks() -> None:
-    validate_hook_document(load_json("plugins/obsidian-memory/hooks/hooks.json"))
+    validate_hook_document(load_json("plugins/obsidian-memory/codex/hooks.json"))
+    validate_agy_hook_document(load_json("plugins/obsidian-memory/antigravity/hooks.json"))
+    validate_agy_mcp_document(load_json("plugins/obsidian-memory/antigravity/mcp_config.json"))
+    require(
+        (PLUGIN / "antigravity" / "logo.svg").is_file(),
+        "antigravity/logo.svg is missing",
+    )
+    require(
+        not (PLUGIN / "hooks" / "hooks.json").exists(),
+        "hooks/hooks.json must not exist: Claude Code would load it beside hooks/mod.json",
+    )
+    require(
+        load_json("plugins/obsidian-memory/hooks/mod.json") == {"modules": ["./register.ts"]},
+        "hooks/mod.json must be exactly {\"modules\": [\"./register.ts\"]}",
+    )
+    require((PLUGIN / "hooks" / "register.ts").is_file(), "hooks/register.ts is missing")
+
+
+def validate_agy_plugin() -> None:
+    spec = importlib.util.spec_from_file_location("wiki_install", ROOT / "scripts" / "install.py")
+    require(spec is not None and spec.loader is not None, "cannot load scripts/install.py")
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    with tempfile.TemporaryDirectory() as temp:
+        staged = Path(temp) / "obsidian-memory"
+        with redirect_stdout(io.StringIO()):
+            module.install_agy_plugin(staged, replace=False)
+        require(
+            module.agy_plugin_status(staged, Path(temp) / "missing-config.json") == "current",
+            "staged Antigravity plugin failed agy_plugin_status",
+        )
+        if shutil.which("agy") is None:
+            print("skipped: agy CLI not found (agy plugin validate not run)")
+            return
+        result = subprocess.run(
+            ["agy", "plugin", "validate", str(staged), "--strict", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode:
+            tail = "\n".join((result.stdout + result.stderr).strip().splitlines()[-15:])
+            raise ValidationError(
+                f"agy plugin validate exited {result.returncode}:\n{tail}"
+            )
+
+
+def validate_claude_mod() -> None:
+    if shutil.which("claude") is None:
+        print("skipped: claude CLI not found (claude plugin validate/test not run)")
+        return
+    for subcommand in ("validate", "test"):
+        result = subprocess.run(
+            ["claude", "plugin", subcommand, str(PLUGIN)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode:
+            tail = "\n".join((result.stdout + result.stderr).strip().splitlines()[-15:])
+            raise ValidationError(
+                f"claude plugin {subcommand} exited {result.returncode}:\n{tail}"
+            )
 
 
 def validate_config_example() -> None:
@@ -246,6 +363,10 @@ def validate_config_example() -> None:
     )
     require(isinstance(config.get("auto_commit"), bool), "auto_commit must be boolean")
     require(isinstance(config.get("auto_digest"), bool), "auto_digest must be boolean")
+    require(
+        isinstance(config.get("auto_refresh_index"), bool),
+        "auto_refresh_index must be boolean",
+    )
     paths = config.get("commit_paths")
     require(
         isinstance(paths, list)
@@ -723,7 +844,7 @@ def validate_memory_policy() -> None:
     require(len(skill_text.split()) <= 700, "SKILL.md exceeds 700 words")
     expected_frontmatter = """---
 name: obsidian-memory
-description: Use a configured Obsidian vault as durable, cross-session memory for Codex and Claude Code. Use when the user asks to remember, save, file, recall, or query knowledge; when work produces a durable decision, task, fact, design, daily update, or handoff context; or when prior project context from the shared vault would materially improve the current task.
+description: Use when the user asks to remember, save, file, recall, or query knowledge in the configured Obsidian vault, when work produces a durable decision, task, fact, design, or handoff, or when prior project context from the vault would materially change the answer. Not for ordinary coding questions the repository answers, or global-memory curation.
 ---
 """
     require(
@@ -1176,6 +1297,7 @@ def validate_memory_research_and_evals(
         "max_tokens",
         "allow_degraded",
         "expect_empty",
+        "expect_abstain",
     }
     recall_ids: set[str] = set()
     configured_roots = load_json("plugins/obsidian-memory/config.example.json").get(
@@ -1240,19 +1362,20 @@ def validate_memory_research_and_evals(
             isinstance(case.get("allow_degraded", False), bool),
             f"{label}: allow_degraded must be boolean",
         )
-        expect_empty = case.get("expect_empty", False)
-        require(
-            isinstance(expect_empty, bool)
-            and (
-                not expect_empty
-                or (
-                    mode == "fast"
-                    and not case["expected_paths"]
-                    and not case["any_of_paths"]
-                )
-            ),
-            f"{label}: expect_empty must be boolean, fast mode, with no expected paths",
-        )
+        for flag in ("expect_empty", "expect_abstain"):
+            expectation = case.get(flag, False)
+            require(
+                isinstance(expectation, bool)
+                and (
+                    not expectation
+                    or (
+                        mode == "fast"
+                        and not case["expected_paths"]
+                        and not case["any_of_paths"]
+                    )
+                ),
+                f"{label}: {flag} must be boolean, fast mode, with no expected paths",
+            )
         for field in ("expected_paths", "any_of_paths", "forbidden_paths"):
             paths = case.get(field)
             require(
@@ -1340,6 +1463,8 @@ def main() -> int:
         ("Python syntax", validate_python),
         ("plugin manifests", validate_manifests),
         ("hook contract", validate_hooks),
+        ("claude mod gate", validate_claude_mod),
+        ("antigravity plugin gate", validate_agy_plugin),
         ("configuration example", validate_config_example),
         ("global record schema", validate_global_record_schema),
         ("memory governance and evals", validate_memory_policy),

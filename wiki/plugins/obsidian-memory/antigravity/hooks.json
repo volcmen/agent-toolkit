@@ -1,0 +1,18 @@
+{
+  "obsidian-memory": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 \"./scripts/obsidian_memory.py\" session-start --agent agy",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 \"./scripts/obsidian_memory.py\" stop --agent agy",
+        "timeout": 30
+      }
+    ]
+  }
+}

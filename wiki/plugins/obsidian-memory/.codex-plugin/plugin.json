@@ -1,7 +1,7 @@
 {
   "name": "obsidian-memory",
   "version": "1.0.0",
-  "description": "Shared, bounded Obsidian vault memory for Codex and Claude Code.",
+  "description": "Shared, bounded Obsidian vault memory for Codex, Claude Code, and Antigravity.",
   "author": {
     "name": "David David"
   },
@@ -11,9 +11,11 @@
     "memory",
     "knowledge-base",
     "claude-code",
-    "codex"
+    "codex",
+    "antigravity"
   ],
   "skills": "./skills/",
+  "hooks": "./codex/hooks.json",
   "interface": {
     "displayName": "Obsidian Memory",
     "shortDescription": "Shared durable memory backed by Obsidian.",

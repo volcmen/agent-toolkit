@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the shared Obsidian memory plugin for Codex and Claude Code."""
+"""Install the shared Obsidian memory plugin for Codex, Claude Code, and Antigravity."""
 
 from __future__ import annotations
 
@@ -21,13 +21,22 @@ PLUGIN = ROOT / "plugins" / "obsidian-memory"
 MARKETPLACE = "ai-workspace"
 PLUGIN_ID = f"obsidian-memory@{MARKETPLACE}"
 POLICY = PLUGIN / "rules" / "obsidian-vault.md"
+CODEX_MANIFEST = PLUGIN / ".codex-plugin" / "plugin.json"
+AGY_ASSETS = PLUGIN / "antigravity"
 CONFIG = Path.home() / ".config" / "obsidian-memory" / "config.json"
 CLAUDE_SETTINGS = Path.home() / ".claude" / "settings.json"
 CLAUDE_POLICY = Path.home() / ".claude" / "rules" / "obsidian-vault.md"
 CODEX_POLICY = Path.home() / ".codex" / "AGENTS.md"
+AGY_CONFIG = Path.home() / ".gemini" / "config" / "config.json"
+AGY_PLUGIN = Path.home() / ".gemini" / "config" / "plugins" / "obsidian-memory"
 CODEX_UPSTREAM_SKILLS = Path.home() / ".codex" / "skills" / "claude-obsidian"
 CLAUDE_MARKETPLACES = Path.home() / ".claude" / "plugins" / "marketplaces"
-LEGACY_COMMAND_FRAGMENTS = ("obsidian-session-start.sh", "obsidian-stop.sh")
+LEGACY_COMMAND_FRAGMENTS = (
+    "obsidian-session-start.sh",
+    "obsidian-stop.sh",
+    "/.claude/scripts/obsidian_memory.py session-start",
+    "/.claude/scripts/obsidian_memory.py stop",
+)
 CODEX_POLICY_START = "<!-- obsidian-memory:managed:start -->"
 CODEX_POLICY_END = "<!-- obsidian-memory:managed:end -->"
 
@@ -262,6 +271,148 @@ def read_existing_config() -> dict[str, Any]:
     return payload
 
 
+def backup_entry(path: Path) -> Path:
+    destination = path.with_name(f"{path.name}.backup-{timestamp()}")
+    if path.is_dir() and not path.is_symlink():
+        shutil.copytree(path, destination, symlinks=True)
+        return destination
+    return backup(path)
+
+
+def remove_entry(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+        return
+    path.unlink()
+
+
+def agy_plugin_manifest() -> dict[str, Any]:
+    manifest = json.loads(CODEX_MANIFEST.read_text(encoding="utf-8"))
+    interface = (
+        manifest.get("interface") if isinstance(manifest.get("interface"), dict) else {}
+    )
+    prompts = [
+        item
+        for item in (interface.get("defaultPrompt") or [])
+        if isinstance(item, str) and item.strip()
+    ][:3]
+    payload: dict[str, Any] = {
+        "name": str(manifest.get("name") or "obsidian-memory"),
+        "displayName": str(interface.get("displayName") or "Obsidian Memory"),
+        "version": str(manifest.get("version") or "1.0.0"),
+        "description": str(manifest.get("description") or ""),
+        "author": manifest.get("author") or {"name": "David David"},
+        "logo": "assets/logo.svg",
+    }
+    if prompts:
+        payload["suggestedPrompts"] = prompts
+    return payload
+
+
+def agy_managed_files() -> dict[str, str]:
+    return {
+        "plugin.json": json.dumps(agy_plugin_manifest(), indent=2) + "\n",
+        "hooks.json": (AGY_ASSETS / "hooks.json").read_text(encoding="utf-8"),
+        "mcp_config.json": (AGY_ASSETS / "mcp_config.json").read_text(encoding="utf-8"),
+        "assets/logo.svg": (AGY_ASSETS / "logo.svg").read_text(encoding="utf-8"),
+    }
+
+
+def agy_managed_links() -> dict[str, Path]:
+    return {
+        "rules/AGENTS.md": POLICY,
+        "scripts/obsidian_memory.py": PLUGIN / "scripts" / "obsidian_memory.py",
+        "skills/obsidian-memory": PLUGIN / "skills" / "obsidian-memory",
+        "skills/global-memory": PLUGIN / "skills" / "global-memory",
+    }
+
+
+def install_agy_plugin(destination: Path, replace: bool = False) -> None:
+    if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
+        if not replace:
+            raise RuntimeError(
+                f"{destination} is not a managed plugin directory; rerun with --replace-guidance after reviewing it"
+            )
+        saved = backup_entry(destination)
+        remove_entry(destination)
+        print(f"backed up Antigravity target: {saved}")
+    destination.mkdir(parents=True, exist_ok=True)
+
+    changed = False
+    for relative, content in agy_managed_files().items():
+        target = destination / relative
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            if not replace:
+                raise RuntimeError(
+                    f"{target} is not a regular file; rerun with --replace-guidance after reviewing it"
+                )
+            saved = backup_entry(target)
+            remove_entry(target)
+            print(f"backed up Antigravity entry: {saved}")
+        existing = target.read_text(encoding="utf-8") if target.is_file() else None
+        if existing != content:
+            atomic_text(target, content)
+            changed = True
+
+    for relative, source in agy_managed_links().items():
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink() and target.resolve() == source.resolve():
+            continue
+        if target.exists() or target.is_symlink():
+            if not replace:
+                raise RuntimeError(
+                    f"{target} already exists and is not managed by obsidian-memory; rerun with --replace-guidance after reviewing it"
+                )
+            saved = backup_entry(target)
+            remove_entry(target)
+            print(f"backed up Antigravity entry: {saved}")
+        target.symlink_to(source, target_is_directory=source.is_dir())
+        changed = True
+
+    if changed:
+        print(f"installed Antigravity plugin: {destination}")
+    else:
+        print(f"Antigravity plugin already current: {destination}")
+
+
+def agy_plugin_status(destination: Path, config_path: Path) -> str:
+    if not destination.exists() and not destination.is_symlink():
+        return "missing"
+    if destination.is_symlink() or not destination.is_dir():
+        return "stale"
+    if config_path.is_file():
+        try:
+            raw_config = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw_config = None
+        if isinstance(raw_config, dict) and isinstance(raw_config.get("plugins"), dict):
+            plugin_entry = raw_config["plugins"].get(destination.name)
+            if isinstance(plugin_entry, dict) and plugin_entry.get("enabled") is False:
+                return "disabled"
+    for relative, expected in agy_managed_files().items():
+        target = destination / relative
+        if target.is_symlink() or not target.is_file():
+            return "stale"
+        try:
+            if target.read_text(encoding="utf-8") != expected:
+                return "stale"
+        except (OSError, UnicodeDecodeError):
+            return "stale"
+    for relative, source in agy_managed_links().items():
+        target = destination / relative
+        try:
+            if (
+                not target.is_symlink()
+                or not target.exists()
+                or target.resolve() != source.resolve()
+            ):
+                return "stale"
+        except OSError:
+            return "stale"
+    return "current"
+
+
 def guidance_status() -> dict[str, Any]:
     if not CONFIG.is_file():
         return {
@@ -269,6 +420,7 @@ def guidance_status() -> dict[str, Any]:
             "ok": True,
             "claude": "not-configured",
             "codex": "not-configured",
+            "agy": "not-configured",
         }
     read_existing_config()
 
@@ -296,11 +448,14 @@ def guidance_status() -> dict[str, Any]:
             elif start_count == 1:
                 codex = "current" if codex_policy_block() in existing else "stale"
 
+    agy = agy_plugin_status(AGY_PLUGIN, AGY_CONFIG)
+
     return {
         "configured": True,
-        "ok": claude == "current" and codex == "current",
+        "ok": claude == "current" and codex == "current" and agy == "current",
         "claude": claude,
         "codex": codex,
+        "agy": agy,
     }
 
 
@@ -409,7 +564,10 @@ def main() -> int:
         elif not status["configured"]:
             print("guidance: not configured")
         else:
-            print(f"guidance: Claude {status['claude']}; Codex {status['codex']}")
+            print(
+                f"guidance: Claude {status['claude']}; Codex {status['codex']}; "
+                f"Antigravity {status['agy']}"
+            )
         return 0 if status["ok"] else 1
 
     if args.reuse_config:
@@ -419,13 +577,14 @@ def main() -> int:
     replace_claude_guidance = args.replace_guidance or args.reuse_config
     link_policy(CLAUDE_POLICY, replace_claude_guidance)
     install_codex_policy(CODEX_POLICY, args.replace_guidance)
+    install_agy_plugin(AGY_PLUGIN, args.replace_guidance)
     if not args.skip_upstream_skill_link:
         link_upstream_skills()
     if not args.keep_legacy_hooks:
         remove_legacy_hooks()
     if not args.skip_product_install:
         install_products()
-    print("installation complete; start new Claude Code and Codex threads")
+    print("installation complete; start new Claude Code, Codex, and Antigravity threads")
     return 0
 
 

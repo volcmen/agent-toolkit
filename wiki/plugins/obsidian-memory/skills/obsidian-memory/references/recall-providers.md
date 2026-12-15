@@ -45,9 +45,22 @@ collection list. Neither provider may search `.raw/`, `.obsidian/`, or `inbox/`.
 - A provider score is a relevance hint only. Governance filtering,
   supersession routing, validity checks, token budgets, and source-note review
   are provider-independent.
-- Fast lexical results must cover a majority of the query terms across their
-  path, title, and snippet. This precision gate is not applied to semantic or
-  hybrid modes, where different wording is the point.
+- Fast lexical results, from QMD or native, must cover a majority of the query
+  terms across their path, title, and snippet. This precision gate is not
+  applied to semantic or hybrid modes, where different wording is the point.
+- `--project NAME` (the `project` field of the `memory_recall` tool) names an
+  existing vault project folder and ranks its notes ahead of comparable hits.
+  It is a soft boost, not a scope: other notes still return.
+- `abstained: true` means no result was returned and nothing was hidden by
+  stale, expired, future, or sensitive filtering. Read it as "nothing relevant
+  is recorded"; it is not a reason to retry with a looser mode. When results
+  are empty and `abstained` is false, the counts `filtered_stale` and
+  `filtered_sensitive` say what was withheld.
+- `degraded` is true when the effective mode differs from the requested mode
+  (native serving `semantic` or `hybrid` as `fast`) or when the selected
+  provider was unavailable or failed and `auto` recovered through native. Native
+  serving `fast` because QMD is disabled in configuration, or after a QMD fast
+  query with no complete lexical match, is not a fault.
 
 Inspect selection and health before debugging recall:
 

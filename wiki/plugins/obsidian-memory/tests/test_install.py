@@ -25,6 +25,8 @@ class InstallTests(unittest.TestCase):
             policy = root / "policy.md"
             claude_policy = root / "claude-rule.md"
             codex_policy = root / "AGENTS.md"
+            agy_plugin = root / "agy-plugins" / "obsidian-memory"
+            agy_config = root / "agy-config.json"
             config = root / "config.json"
             vault = root / "vault"
             (vault / "wiki").mkdir(parents=True)
@@ -34,18 +36,26 @@ class InstallTests(unittest.TestCase):
                 mock.patch.object(MODULE, "POLICY", policy),
                 mock.patch.object(MODULE, "CLAUDE_POLICY", claude_policy),
                 mock.patch.object(MODULE, "CODEX_POLICY", codex_policy),
+                mock.patch.object(MODULE, "AGY_PLUGIN", agy_plugin),
+                mock.patch.object(MODULE, "AGY_CONFIG", agy_config),
                 mock.patch.object(MODULE, "CONFIG", config),
             ):
                 missing = MODULE.guidance_status()
                 MODULE.link_policy(claude_policy, replace=False)
                 MODULE.install_codex_policy(codex_policy)
+                partial = MODULE.guidance_status()
+                MODULE.install_agy_plugin(agy_plugin)
                 current = MODULE.guidance_status()
             self.assertFalse(missing["ok"])
             self.assertEqual(missing["claude"], "missing")
             self.assertEqual(missing["codex"], "missing")
+            self.assertEqual(missing["agy"], "missing")
+            self.assertFalse(partial["ok"])
+            self.assertEqual(partial["agy"], "missing")
             self.assertTrue(current["ok"])
             self.assertEqual(current["claude"], "current")
             self.assertEqual(current["codex"], "current")
+            self.assertEqual(current["agy"], "current")
 
     def test_guidance_status_reports_stale_claude_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -62,6 +72,8 @@ class InstallTests(unittest.TestCase):
                 mock.patch.object(MODULE, "POLICY", policy),
                 mock.patch.object(MODULE, "CLAUDE_POLICY", claude_policy),
                 mock.patch.object(MODULE, "CODEX_POLICY", root / "missing-agents.md"),
+                mock.patch.object(MODULE, "AGY_PLUGIN", root / "missing-agy"),
+                mock.patch.object(MODULE, "AGY_CONFIG", root / "missing-agy.json"),
                 mock.patch.object(MODULE, "CONFIG", config),
             ):
                 status = MODULE.guidance_status()
@@ -83,6 +95,8 @@ class InstallTests(unittest.TestCase):
                 mock.patch.object(MODULE, "POLICY", policy),
                 mock.patch.object(MODULE, "CLAUDE_POLICY", root / "missing-rule.md"),
                 mock.patch.object(MODULE, "CODEX_POLICY", codex_policy),
+                mock.patch.object(MODULE, "AGY_PLUGIN", root / "missing-agy"),
+                mock.patch.object(MODULE, "AGY_CONFIG", root / "missing-agy.json"),
                 mock.patch.object(MODULE, "CONFIG", config),
             ):
                 self.assertEqual(MODULE.guidance_status()["codex"], "stale")
@@ -105,6 +119,8 @@ class InstallTests(unittest.TestCase):
                 mock.patch.object(MODULE, "POLICY", policy),
                 mock.patch.object(MODULE, "CLAUDE_POLICY", root / "missing-rule.md"),
                 mock.patch.object(MODULE, "CODEX_POLICY", codex_policy),
+                mock.patch.object(MODULE, "AGY_PLUGIN", root / "missing-agy"),
+                mock.patch.object(MODULE, "AGY_CONFIG", root / "missing-agy.json"),
                 mock.patch.object(MODULE, "CONFIG", config),
             ):
                 self.assertEqual(MODULE.guidance_status()["codex"], "malformed")
@@ -143,6 +159,7 @@ class InstallTests(unittest.TestCase):
                 ]),
                 mock.patch.object(MODULE, "link_policy"),
                 mock.patch.object(MODULE, "install_codex_policy"),
+                mock.patch.object(MODULE, "install_agy_plugin"),
             ):
                 self.assertEqual(MODULE.main(), 0)
             self.assertEqual(config.read_text(encoding="utf-8"), original)
@@ -164,6 +181,7 @@ class InstallTests(unittest.TestCase):
                 mock.patch.object(MODULE, "POLICY", policy),
                 mock.patch.object(MODULE, "CLAUDE_POLICY", claude_policy),
                 mock.patch.object(MODULE, "CODEX_POLICY", codex_policy),
+                mock.patch.object(MODULE, "AGY_PLUGIN", root / "agy-plugin"),
                 mock.patch.object(sys, "argv", [
                     "install.py",
                     "--reuse-config",
@@ -201,6 +219,7 @@ class InstallTests(unittest.TestCase):
                 mock.patch.object(MODULE, "POLICY", policy),
                 mock.patch.object(MODULE, "CLAUDE_POLICY", claude_policy),
                 mock.patch.object(MODULE, "CODEX_POLICY", codex_policy),
+                mock.patch.object(MODULE, "AGY_PLUGIN", root / "agy-plugin"),
                 mock.patch.object(
                     sys,
                     "argv",
@@ -245,6 +264,7 @@ class InstallTests(unittest.TestCase):
                 mock.patch.object(MODULE, "POLICY", policy),
                 mock.patch.object(MODULE, "CLAUDE_POLICY", claude_policy),
                 mock.patch.object(MODULE, "CODEX_POLICY", codex_policy),
+                mock.patch.object(MODULE, "AGY_PLUGIN", root / "agy-plugin"),
                 mock.patch.object(
                     sys,
                     "argv",
@@ -282,10 +302,13 @@ class InstallTests(unittest.TestCase):
                 mock.patch.object(MODULE, "POLICY", policy),
                 mock.patch.object(MODULE, "CLAUDE_POLICY", root / "missing-rule.md"),
                 mock.patch.object(MODULE, "CODEX_POLICY", root / "missing-agents.md"),
+                mock.patch.object(MODULE, "AGY_PLUGIN", root / "missing-agy"),
+                mock.patch.object(MODULE, "AGY_CONFIG", root / "missing-agy.json"),
                 mock.patch.object(sys, "argv", ["install.py", "--status", "--json"]),
                 mock.patch.object(MODULE, "configure") as configure,
                 mock.patch.object(MODULE, "link_policy") as link_policy,
                 mock.patch.object(MODULE, "install_codex_policy") as install_codex_policy,
+                mock.patch.object(MODULE, "install_agy_plugin") as install_agy_plugin,
                 mock.patch.object(MODULE, "link_upstream_skills") as link_upstream_skills,
                 mock.patch.object(MODULE, "remove_legacy_hooks") as remove_legacy_hooks,
                 mock.patch.object(MODULE, "install_products") as install_products,
@@ -296,6 +319,7 @@ class InstallTests(unittest.TestCase):
                 configure,
                 link_policy,
                 install_codex_policy,
+                install_agy_plugin,
                 link_upstream_skills,
                 remove_legacy_hooks,
                 install_products,
@@ -322,6 +346,7 @@ class InstallTests(unittest.TestCase):
                     "ok": True,
                     "claude": "not-configured",
                     "codex": "not-configured",
+                    "agy": "not-configured",
                 },
             )
 
@@ -387,6 +412,35 @@ class InstallTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     MODULE.install_codex_policy(destination)
 
+    def test_remove_legacy_hooks_drops_claude_core_commands_and_keeps_the_rest(self) -> None:
+        home = "/Users/someone/.claude"
+        retired = (
+            f"python3 {home}/scripts/obsidian_memory.py session-start",
+            f"python3 {home}/scripts/obsidian_memory.py stop",
+        )
+        kept = {
+            "type": "command",
+            "command": f"bash {home}/hooks/f17-ticket-keys.sh",
+        }
+        settings = {
+            "model": "opus",
+            "hooks": {
+                "SessionStart": [
+                    {"hooks": [{"type": "command", "command": retired[0]}]},
+                    {"hooks": [kept]},
+                ],
+                "Stop": [{"hooks": [{"type": "command", "command": retired[1]}]}],
+            },
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "settings.json"
+            path.write_text(json.dumps(settings), encoding="utf-8")
+            with mock.patch.object(MODULE, "CLAUDE_SETTINGS", path), redirect_stdout(io.StringIO()):
+                MODULE.remove_legacy_hooks()
+            written = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(written["model"], "opus")
+        self.assertEqual(written["hooks"], {"SessionStart": [{"hooks": [kept]}]})
+
     def test_plugin_cache_repoints_broken_versions_for_active_threads(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             cache = Path(temp)
@@ -412,6 +466,65 @@ class InstallTests(unittest.TestCase):
 
             self.assertTrue(previous.is_dir())
             self.assertFalse(previous.is_symlink())
+
+    def test_agy_plugin_status_detects_missing_disabled_stale_and_current(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            agy_plugin = root / "plugins" / "obsidian-memory"
+            agy_config = root / "config.json"
+            self.assertEqual(MODULE.agy_plugin_status(agy_plugin, agy_config), "missing")
+
+            with redirect_stdout(io.StringIO()):
+                MODULE.install_agy_plugin(agy_plugin)
+            self.assertEqual(MODULE.agy_plugin_status(agy_plugin, agy_config), "current")
+
+            agy_config.write_text(
+                json.dumps({"plugins": {"obsidian-memory": {"enabled": False}}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(MODULE.agy_plugin_status(agy_plugin, agy_config), "disabled")
+
+            agy_config.write_text(
+                json.dumps({"plugins": {"obsidian-memory": {"enabled": True}}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(MODULE.agy_plugin_status(agy_plugin, agy_config), "current")
+
+            (agy_plugin / "hooks.json").write_text("{}\n", encoding="utf-8")
+            self.assertEqual(MODULE.agy_plugin_status(agy_plugin, agy_config), "stale")
+
+            with redirect_stdout(io.StringIO()):
+                MODULE.install_agy_plugin(agy_plugin)
+            self.assertEqual(MODULE.agy_plugin_status(agy_plugin, agy_config), "current")
+
+            other = root / "foreign.md"
+            other.write_text("other\n", encoding="utf-8")
+            (agy_plugin / "rules" / "AGENTS.md").unlink()
+            (agy_plugin / "rules" / "AGENTS.md").symlink_to(other)
+            self.assertEqual(MODULE.agy_plugin_status(agy_plugin, agy_config), "stale")
+
+    def test_agy_plugin_refuses_unmanaged_conflicts_until_replace_guidance(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            agy_plugin = root / "plugins" / "obsidian-memory"
+            foreign = root / "foreign-plugin"
+            foreign.mkdir()
+            (foreign / "keep.txt").write_text("KEEP\n", encoding="utf-8")
+            agy_plugin.parent.mkdir(parents=True)
+            agy_plugin.symlink_to(foreign, target_is_directory=True)
+
+            with self.assertRaisesRegex(RuntimeError, "not a managed plugin directory"):
+                MODULE.install_agy_plugin(agy_plugin, replace=False)
+            self.assertTrue(agy_plugin.is_symlink())
+
+            with redirect_stdout(io.StringIO()):
+                MODULE.install_agy_plugin(agy_plugin, replace=True)
+            self.assertFalse(agy_plugin.is_symlink())
+            self.assertEqual(
+                MODULE.agy_plugin_status(agy_plugin, root / "missing.json"),
+                "current",
+            )
+            self.assertEqual((foreign / "keep.txt").read_text(encoding="utf-8"), "KEEP\n")
 
 
 if __name__ == "__main__":

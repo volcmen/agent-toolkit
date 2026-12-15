@@ -7,7 +7,7 @@ selection, native fallback, and scope rules.
 
 ## Retrieval ladder
 
-1. Use the SessionStart L0 capsule when recent active context is sufficient. It
+1. Use the session L0 capsule when recent active context is sufficient. It
    contains a current hot-cache excerpt and route counts, not complete memory.
 2. Inspect `providers --json` when provider health or capability matters. With
    `recall_provider: auto`, the wrapper selects QMD when healthy and native
@@ -73,8 +73,15 @@ intentionally benchmarking deeper reranking.
 
 ## Freshness
 
-The native provider reads Markdown directly and needs no refresh. When QMD is
-enabled, refresh its lexical index after substantive vault writes:
+The native provider reads Markdown directly and needs no refresh. With
+`auto_refresh_index: true`, `session-start` and `stop` start a detached
+`refresh-index --embed --auto` when one is due, so no manual refresh is needed:
+it holds `<config stem>.qmd-refresh.lock` (a running refresh makes the next one
+skip), runs at most every 10 minutes, waits an hour after a failure, skips when
+no note changed since the stamp, and records each outcome in
+`<config stem>.qmd-refresh-run.json`. A manual `refresh-index` takes the same
+lock and records its outcome too. Without auto refresh, refresh the lexical
+index after substantive vault writes:
 
 ```bash
 python3 "<plugin-root>/scripts/obsidian_memory.py" refresh-index
@@ -93,11 +100,14 @@ untouched. `doctor` and `providers --json` report `index_lag_files` (Markdown
 files under the configured collection roots modified after the stamp) and
 `index_refreshed_at`, both null without a stamp. `lint` raises `qmd-index-stale`
 when the stamp is missing, or files changed and the stamp is over 24 hours old.
-SessionStart adds one status line to the memory routes when 25 or more files
-changed or the stamp is missing. The lag is never a recall warning.
+With auto refresh off, `session-start` adds one status line to the memory
+routes when 25 or more files changed or the stamp is missing; with it on, the
+line appears only after a background refresh failed. The lag is never a recall
+warning.
 
-Do not run model loading or embedding from SessionStart or Stop hooks. Those
-hooks must remain bounded and reliable.
+Lifecycle hooks and mod handlers never load models or embed inline; they must
+remain bounded and reliable, so the only index work they cause is the detached
+auto refresh above.
 
 ## Scope and privacy
 

@@ -53,7 +53,11 @@ Use `expected_paths` for all-required results, `any_of_paths` for one-of results
 and `forbidden_paths` for results that must stay absent. The optional boolean
 `expect_empty` passes only when recall returns no paths; it is accepted only
 with `fast` mode and empty `expected_paths`/`any_of_paths`, because semantic and
-hybrid modes always return nearest neighbours.
+hybrid modes always return nearest neighbours. The optional boolean
+`expect_abstain` has the same constraints and additionally requires the recall
+response to carry `abstained: true`, so a query whose only matches were hidden
+by stale or sensitive filtering fails it; use it for a question the vault must
+not answer.
 
 Each operator-authored case ID must match the portable opaque grammar
 `[A-Za-z0-9][A-Za-z0-9._-]{0,119}` and be unique. IDs are emitted verbatim, so
@@ -79,8 +83,8 @@ when absent; MRR and recall@k stay with `qmd bench`).
 The aggregate adds pass totals and median elapsed/token values. Reports never
 contain queries, note bodies, snippets, titles, tracebacks, or absolute fixture
 or vault paths. Fixed reasons are `missing-expected`, `missing-any-of`,
-`forbidden-returned`, `unexpected-results`, `unexpected-degradation`, `token-limit-exceeded`, and
-`recall-error`.
+`forbidden-returned`, `unexpected-results`, `not-abstained`,
+`unexpected-degradation`, `token-limit-exceeded`, and `recall-error`.
 
 The command reuses normal recall orchestration. It is read-only and manual: it
 does not write the vault, refresh or embed QMD, commit changes, or run from

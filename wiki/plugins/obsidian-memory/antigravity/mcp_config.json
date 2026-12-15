@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "mem": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/obsidian_memory.py",
+        "mcp"
+      ]
+    }
+  }
+}

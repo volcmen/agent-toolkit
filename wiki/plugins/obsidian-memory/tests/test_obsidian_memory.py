@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -278,6 +279,33 @@ Prior: old unrelated outcome.
             item["code"] for item in report["findings"] if item["code"].startswith("global-")
         ]
         self.assertEqual(global_codes, [])
+
+    def test_global_owner_config_replaces_the_hardcoded_owner(self) -> None:
+        def owner_codes(owner: str, **config: object) -> list[str]:
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                vault = self.make_vault(root)
+                self.write_global_record(vault, owner=owner)
+                config_path = self.write_config(root, vault, global_memory_root="wiki/global", **config)
+                with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}):
+                    loaded, _ = MODULE.load_config()
+                    report = MODULE.audit_vault(loaded)
+            return [i["code"] for i in report["findings"] if i["code"] == "global-invalid-owner"]
+
+        self.assertEqual(owner_codes("david"), [])
+        self.assertEqual(owner_codes("alice"), ["global-invalid-owner"])
+        self.assertEqual(owner_codes("alice", global_owner="alice"), [])
+        self.assertEqual(owner_codes("david", global_owner="alice"), ["global-invalid-owner"])
+        self.assertEqual(MODULE.DEFAULTS["global_owner"], "david")
+
+    def test_global_owner_config_must_be_a_trimmed_non_empty_string(self) -> None:
+        for bad in ("", "  ", " alice", 7, ["alice"], "x" * 121):
+            with self.subTest(owner=bad), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                config_path = self.write_config(root, self.make_vault(root), global_owner=bad)
+                with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}):
+                    with self.assertRaises(MODULE.ConfigurationError):
+                        MODULE.load_config()
 
     def test_global_record_contract_reports_each_invalid_field_without_values(self) -> None:
         cases = {
@@ -3054,7 +3082,10 @@ Prior: old unrelated outcome.
             self.assertEqual(payload["provider"], "native")
             self.assertEqual(payload["results"][0]["path"], "wiki/provider.md")
             self.assertEqual(payload["diagnostics"]["filtered_low_coverage"], 1)
-            self.assertIn("no sufficiently complete", payload["warnings"][0])
+            self.assertIn("no sufficiently complete", payload["diagnostics"]["fallback"])
+            self.assertFalse(payload["degraded"])
+            self.assertNotIn("warnings", payload)
+            self.assertFalse(payload["abstained"])
 
     def test_provider_status_keeps_markdown_canonical(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -3226,7 +3257,9 @@ Prior: old unrelated outcome.
             self.assertEqual(payload["requested_mode"], "semantic")
             self.assertEqual(payload["mode"], "fast")
             self.assertEqual(payload["results"][0]["path"], "projects/alpha/provider.md")
-            self.assertIn("no governed in-scope", payload["warnings"][0])
+            self.assertIn("no governed in-scope", payload["diagnostics"]["fallback"])
+            self.assertTrue(payload["degraded"])
+            self.assertNotIn("warnings", payload)
 
     def test_qmd_uri_recovers_one_canonical_filename_normalized_by_qmd(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -5125,22 +5158,25 @@ Prior: old unrelated outcome.
             config_path = self.write_config(root, vault, commit_paths=["wiki"])
             deadlines = []
             original = MODULE.run_git
+            now = [time.monotonic()]
+            clock = mock.Mock(wraps=time)
+            clock.monotonic = lambda: now[0]
 
             def delayed_git(*args):
                 deadlines.append(MODULE.COMMIT_DEADLINE.get())
-                time.sleep(0.1)
+                now[0] += MODULE.COMMIT_TIMEOUT_SECONDS * 0.6
                 return original(*args)
 
             with (
                 mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}),
-                mock.patch.object(MODULE, "COMMIT_TIMEOUT_SECONDS", 0.25),
+                mock.patch.object(MODULE, "time", clock),
                 mock.patch.object(MODULE, "run_git", side_effect=delayed_git),
             ):
                 config, _ = MODULE.load_config()
                 ok, detail = MODULE.safe_commit_paths(config, config_path)
             self.assertFalse(ok)
             self.assertIn("timed out", detail)
-            self.assertGreaterEqual(len(deadlines), 2)
+            self.assertEqual(len(deadlines), 2)
             self.assertEqual(len(set(deadlines)), 1)
             self.assertIsNone(MODULE.COMMIT_DEADLINE.get())
 
@@ -6826,7 +6862,6 @@ Prior: old unrelated outcome.
                 ("explicit-native-changed", "native", "fast", "qmd", "fast", False),
                 ("explicit-qmd-changed", "qmd", "fast", "native", "fast", True),
                 ("unmarked-mode-change", "qmd", "hybrid", "qmd", "fast", False),
-                ("unmarked-auto-fallback", "auto", "fast", "native", "fast", False),
                 ("native-semantic", "native", "semantic", "native", "semantic", True),
                 ("qmd-mode-change", "qmd", "hybrid", "qmd", "fast", True),
                 ("native-false-degradation", "native", "fast", "native", "fast", True),
@@ -6895,6 +6930,7 @@ Prior: old unrelated outcome.
                 ("auto-qmd", "auto", "hybrid", "qmd", "hybrid", False),
                 ("auto-native-mode", "auto", "hybrid", "native", "fast", True),
                 ("auto-native-provider", "auto", "fast", "native", "fast", True),
+                ("auto-designed-fallback", "auto", "fast", "native", "fast", False),
             )
             for (
                 case_id,
@@ -7228,12 +7264,12 @@ Prior: old unrelated outcome.
                 cases = MODULE.load_recall_eval_suite(example, config)
         self.assertEqual(
             [case.id for case in cases],
-            ["scoped-current-decision", "ordinary-global-record"],
+            ["scoped-current-decision", "ordinary-global-record", "no-answer-query"],
         )
+        self.assertTrue(cases[-1].expect_empty)
         self.assertNotIn(str(Path.home()), example.read_text(encoding="utf-8"))
 
-    def test_hook_checker_rejects_chained_posix_and_windows_commands(self) -> None:
-        """Catches a trailing allowed token laundering another lifecycle command."""
+    def load_repository_check(self):
         check_script = SCRIPT.parents[3] / "scripts" / "check.py"
         check_spec = importlib.util.spec_from_file_location(
             "obsidian_memory_repository_check", check_script
@@ -7241,7 +7277,122 @@ Prior: old unrelated outcome.
         assert check_spec and check_spec.loader
         check_module = importlib.util.module_from_spec(check_spec)
         check_spec.loader.exec_module(check_module)
-        hooks_path = SCRIPT.parents[1] / "hooks" / "hooks.json"
+        return check_module
+
+    def check_module_over_copy(self, root: Path):
+        check_module = self.load_repository_check()
+        copy = root / "wiki"
+        shutil.copytree(
+            check_module.ROOT,
+            copy,
+            ignore=shutil.ignore_patterns("__pycache__", "tests", ".git", "node_modules"),
+        )
+        check_module.ROOT = copy
+        check_module.PLUGIN = copy / "plugins" / "obsidian-memory"
+        return check_module
+
+    def test_hook_contract_pins_codex_hooks_and_the_claude_mod(self) -> None:
+        """Catches Claude double-loading hooks, or a mod manifest drifting from register.ts."""
+        with tempfile.TemporaryDirectory() as temp:
+            check_module = self.check_module_over_copy(Path(temp))
+            plugin = check_module.PLUGIN
+            check_module.validate_hooks()
+
+            (plugin / "hooks" / "hooks.json").write_text(
+                (plugin / "codex" / "hooks.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(check_module.ValidationError, "must not exist"):
+                check_module.validate_hooks()
+            (plugin / "hooks" / "hooks.json").unlink()
+
+            mod = plugin / "hooks" / "mod.json"
+            for variant in (
+                {"modules": ["./register.ts", "./memory.ts"]},
+                {"modules": ["./other.ts"]},
+                {"modules": ["./register.ts"], "extra": True},
+            ):
+                with self.subTest(variant=variant):
+                    mod.write_text(json.dumps(variant), encoding="utf-8")
+                    with self.assertRaisesRegex(check_module.ValidationError, "mod.json"):
+                        check_module.validate_hooks()
+            mod.write_text('{"modules": ["./register.ts"]}', encoding="utf-8")
+
+            (plugin / "hooks" / "register.ts").unlink()
+            with self.assertRaisesRegex(check_module.ValidationError, "register.ts"):
+                check_module.validate_hooks()
+
+            (plugin / "codex" / "hooks.json").unlink()
+            with self.assertRaisesRegex(check_module.ValidationError, "hooks.json"):
+                check_module.validate_hooks()
+
+    def test_recall_fixture_validates_expect_abstain_like_expect_empty(self) -> None:
+        """Catches the repository check accepting a non-boolean or non-fast abstain expectation."""
+        with tempfile.TemporaryDirectory() as temp:
+            check_module = self.check_module_over_copy(Path(temp))
+            check_module.validate_memory_policy()
+            example = check_module.PLUGIN / "evals" / "recall-evals.example.json"
+            baseline = json.loads(example.read_text(encoding="utf-8"))
+            self.assertIs(baseline["cases"][-1]["expect_abstain"], True)
+            for override in (
+                {"expect_abstain": "yes"},
+                {"expect_empty": False, "mode": "hybrid"},
+                {"expect_empty": False, "expected_paths": ["wiki/a.md"]},
+                {"expect_empty": False, "any_of_paths": ["wiki/a.md"]},
+            ):
+                with self.subTest(override=override):
+                    document = json.loads(json.dumps(baseline))
+                    document["cases"][-1].update(override)
+                    example.write_text(json.dumps(document), encoding="utf-8")
+                    with self.assertRaisesRegex(
+                        check_module.ValidationError, "expect_abstain must be boolean"
+                    ):
+                        check_module.validate_memory_policy()
+
+    def test_claude_mod_gate_runs_validate_and_test_and_never_passes_silently(self) -> None:
+        """Catches a mod gate that ignores a failing claude run or hides that it did not run."""
+        check_module = self.load_repository_check()
+        plugin = str(check_module.PLUGIN)
+        with mock.patch.object(check_module.shutil, "which", return_value=None):
+            with contextlib.redirect_stdout(io.StringIO()) as skipped:
+                check_module.validate_claude_mod()
+        self.assertIn("skipped: claude CLI not found", skipped.getvalue())
+
+        ran = []
+
+        def fake_run(command, **_):
+            ran.append(command)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with (
+            mock.patch.object(check_module.shutil, "which", return_value="/bin/claude"),
+            mock.patch.object(check_module.subprocess, "run", side_effect=fake_run),
+        ):
+            check_module.validate_claude_mod()
+        self.assertEqual(
+            ran,
+            [["claude", "plugin", "validate", plugin], ["claude", "plugin", "test", plugin]],
+        )
+
+        for failing in ("validate", "test"):
+            with self.subTest(failing=failing):
+                def failing_run(command, **_):
+                    code = 3 if command[2] == failing else 0
+                    return subprocess.CompletedProcess(command, code, "", "boom")
+
+                with (
+                    mock.patch.object(check_module.shutil, "which", return_value="/bin/claude"),
+                    mock.patch.object(check_module.subprocess, "run", side_effect=failing_run),
+                ):
+                    with self.assertRaisesRegex(
+                        check_module.ValidationError, f"claude plugin {failing} exited 3"
+                    ):
+                        check_module.validate_claude_mod()
+
+    def test_hook_checker_rejects_chained_posix_and_windows_commands(self) -> None:
+        """Catches a trailing allowed token laundering another lifecycle command."""
+        check_module = self.load_repository_check()
+        hooks_path = SCRIPT.parents[1] / "codex" / "hooks.json"
         baseline = json.loads(hooks_path.read_text(encoding="utf-8"))
         check_module.validate_hook_document(baseline)
 
@@ -9627,7 +9778,9 @@ Prior: old unrelated outcome.
                 "wiki/log.md": "---\ntype: meta\ncreated: 2026-01-01\n---\n",
                 "wiki/concepts/alpha.md": front + "Body\n",
                 "projects/_index.md": "---\ntype: meta\ncreated: 2026-01-01\n---\n[[projects/alpha/README]]\n",
-                "projects/alpha/README.md": "---\ntype: project\nstatus: active\ncreated: 2026-01-01\n---\n",
+                "projects/alpha/README.md": (
+                    f"---\ntype: project\nstatus: active\ncreated: 2026-01-01\nupdated: {dt.date.today()}\n---\n"
+                ),
                 "inbox/_index.md": "---\ntype: meta\ncreated: 2026-01-01\n---\n",
                 **(extra or {}),
             },
@@ -9840,6 +9993,131 @@ Prior: old unrelated outcome.
             found, {"wiki/concepts/orphan.md", "wiki/meta/dashboard.md", "projects/beta"}
         )
 
+    def lint_codes(self, vault: Path, code: str, **options: int) -> list[tuple[str, str | None]]:
+        report = MODULE.lint_vault({"vault": vault}, **options)
+        return [(f["path"], f.get("field")) for f in report["findings"] if f["code"] == code]
+
+    def test_lint_link_ambiguous_flags_only_unqualified_names_matching_several_notes(self) -> None:
+        head = "---\ntype: journal\ncreated: 2026-01-01\n---\n"
+        extra = {
+            "projects/alpha/hot.md": "---\ntype: hot\ncreated: 2026-01-01\n---\n",
+            "wiki/journal/note.md": head + "[[hot]] [[hot|alias]] [[wiki/hot]] [[alpha]] [[Hot.md]]\n",
+            "projects/alpha/journal/auto/digest.md": head + "[[hot]]\n",
+            "_templates/beta.md": head,
+            "wiki/concepts/beta.md": head,
+            "wiki/journal/solo.md": head + "[[beta]]\n",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp), extra)
+            report = MODULE.lint_vault({"vault": vault})
+        found = [f for f in report["findings"] if f["code"] == "link-ambiguous"]
+        self.assertEqual([f["path"] for f in found], ["wiki/journal/note.md"] * 2)
+        self.assertTrue(all(f["severity"] == "warning" for f in found))
+        self.assertTrue(all("2 notes" in f["detail"] for f in found))
+
+    def test_lint_ddr_number_duplicate_reports_repeated_prefix_within_one_folder(self) -> None:
+        head = "---\ntype: decision\nstatus: accepted\ndate: 2026-01-01\n---\n"
+        extra = {
+            "projects/alpha/decisions/0001-first.md": head,
+            "projects/alpha/decisions/0001-second.md": head,
+            "projects/alpha/decisions/0002-third.md": head,
+            "projects/beta/decisions/0001-other.md": head,
+            "projects/alpha/notes/0002-not-a-decision.md": "---\ntype: journal\ncreated: 2026-01-01\n---\n",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp), extra)
+            found = self.lint_codes(vault, "ddr-number-duplicate")
+        self.assertEqual(found, [("projects/alpha/decisions/0001-second.md", None)])
+
+    def test_lint_synthesis_stale_compares_updated_with_newest_timeline_entry(self) -> None:
+        def page(updated: str, timeline: str) -> str:
+            return (
+                f"---\ntype: concept\nstatus: active\ncreated: 2026-01-01\nupdated: {updated}\n---\n"
+                f"# T\nSynthesis\n\n## Timeline\n{timeline}\n## Other\n- **2030-01-01** — ignored\n"
+            )
+
+        extra = {
+            "wiki/concepts/stale.md": page("2026-02-01", "- **2026-01-05** — a\n- **2026-03-01** — b\n"),
+            "wiki/concepts/fresh.md": page("2026-03-01", "- **2026-03-01** — b\n"),
+            "wiki/concepts/empty.md": page("2026-03-01", ""),
+            "wiki/concepts/undated.md": "---\ntype: concept\nstatus: active\ncreated: 2026-01-01\n---\n## Timeline\n- **2026-03-01** — b\n",
+            "wiki/journal/elsewhere.md": page("2026-02-01", "- **2026-03-01** — b\n").replace("concept", "journal"),
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp), extra)
+            found = self.lint_codes(vault, "synthesis-stale")
+        self.assertEqual(found, [("wiki/concepts/stale.md", "updated")])
+
+    def test_lint_type_unknown_flags_types_outside_the_vocabulary(self) -> None:
+        def note(note_type: str) -> str:
+            return f"---\ntype: {note_type}\ncreated: 2026-01-01\n---\n"
+
+        extra = {
+            "wiki/journal/odd.md": note("gizmo"),
+            "wiki/journal/also-odd.md": note("Concept"),
+            "wiki/journal/untyped.md": "---\ncreated: 2026-01-01\n---\n",
+            **{f"wiki/journal/ok-{kind}.md": note(kind) for kind in sorted(MODULE.LINT_KNOWN_TYPES - MODULE.LINT_STATUS_TYPES)},
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp), extra)
+            found = self.lint_codes(vault, "type-unknown")
+        self.assertEqual(
+            found, [("wiki/journal/also-odd.md", "type"), ("wiki/journal/odd.md", "type")]
+        )
+
+    def test_lint_type_vocabulary_covers_the_documented_and_template_types(self) -> None:
+        self.assertTrue(MODULE.LINT_STATUS_TYPES <= MODULE.LINT_KNOWN_TYPES)
+        self.assertTrue(
+            {"journal", "daily", "meta", "hot", "inbox", "session-digest", "tasks", "moc", "fleeting", "diagram"}
+            <= MODULE.LINT_KNOWN_TYPES
+        )
+
+    def test_lint_inbox_checkpoint_flags_checkpoint_slugs_and_headings(self) -> None:
+        head = "---\ntype: inbox\ncreated: {}\n---\n".format(dt.date.today())
+        extra = {
+            "inbox/2026-01-01-desk-checkpoint.md": head + "# Desk\n",
+            "inbox/2026-01-01-notes.md": head + "## Request\nx\n## Next steps\n- y\n",
+            "inbox/2026-01-01-idea.md": head + "## Request\nonly one heading\n",
+            "inbox/2026-01-01-plain.md": head + "# Plain idea\n",
+            "wiki/journal/2026-01-01-checkpoint.md": head,
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp), extra)
+            found = [p for p, _ in self.lint_codes(vault, "inbox-checkpoint")]
+        self.assertEqual(
+            found, ["inbox/2026-01-01-desk-checkpoint.md", "inbox/2026-01-01-notes.md"]
+        )
+
+    def test_lint_project_dormant_is_info_and_uses_the_threshold(self) -> None:
+        today = dt.date.today()
+        old = (today - dt.timedelta(days=120)).isoformat()
+        recent = (today - dt.timedelta(days=10)).isoformat()
+
+        def readme(status: str, updated: str) -> str:
+            return f"---\ntype: project\nstatus: {status}\ncreated: 2025-01-01\nupdated: {updated}\n---\n"
+
+        extra = {
+            "projects/stale/README.md": readme("active", old),
+            "projects/lively/README.md": readme("active", old),
+            "projects/lively/journal/%s.md" % recent: "---\ntype: journal\ncreated: %s\n---\n" % recent,
+            "projects/done/README.md": readme("done", old),
+            "projects/fresh/README.md": readme("active", recent),
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(Path(temp), extra)
+            report = MODULE.lint_vault({"vault": vault})
+            tight = self.lint_codes(vault, "project-dormant", dormant_days=5)
+            loose = self.lint_codes(vault, "project-dormant", dormant_days=200)
+        dormant = [f for f in report["findings"] if f["code"] == "project-dormant"]
+        self.assertEqual([f["path"] for f in dormant], ["projects/stale/README.md"])
+        self.assertEqual(dormant[0]["severity"], "info")
+        self.assertEqual(report["counts"]["info"], 1)
+        self.assertEqual(
+            [p for p, _ in tight],
+            ["projects/fresh/README.md", "projects/lively/README.md", "projects/stale/README.md"],
+        )
+        self.assertEqual(loose, [])
+
     def test_lint_findings_are_capped_with_full_counts_and_a_truncated_flag(self) -> None:
         extra = {
             f"wiki/journal/n{i}.md": "---\ntype: journal\ncreated: 2026-01-01\n---\n[[gone-%d]]\n" % i
@@ -9898,10 +10176,10 @@ Prior: old unrelated outcome.
         self.assertEqual(
             set(payload), {"ok", "files_scanned", "counts", "truncated", "findings"}
         )
-        self.assertEqual(set(payload["counts"]), {"errors", "warnings", "checks"})
         self.assertEqual(set(payload["counts"]["checks"]), set(MODULE.LINT_CHECKS))
         self.assertEqual(payload["counts"]["warnings"], len(payload["findings"]))
         self.assertTrue(all(f["severity"] == "warning" for f in payload["findings"]))
+        self.assertEqual(set(payload["counts"]), {"errors", "warnings", "info", "checks"})
         self.assertEqual(broken.returncode, 2)
         self.assertIn("configuration-error", broken.stderr)
 
@@ -9979,6 +10257,190 @@ Prior: old unrelated outcome.
             written = json.loads(stamp.read_text(encoding="utf-8"))
             self.assertTrue(before <= written["updated_at"] <= after)
             self.assertIs(written["embedded"], True)
+
+    def age_refresh_run(self, config_path: Path, seconds: float) -> None:
+        run_path = MODULE.qmd_refresh_run_path(config_path)
+        run = json.loads(run_path.read_text(encoding="utf-8"))
+        run["at"] = time.time() - seconds
+        run_path.write_text(json.dumps(run), encoding="utf-8")
+
+    def test_auto_refresh_runs_qmd_only_when_enabled_due_and_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config_path = self.write_config(root, vault, qmd_enabled=True)
+            stamp = self.write_stamp(config_path, time.time() + 1)
+            run_path = MODULE.qmd_refresh_run_path(config_path)
+            ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+            bad = subprocess.CompletedProcess(args=[], returncode=3, stdout="", stderr="boom")
+            forbidden = AssertionError("qmd must not run")
+            with (
+                mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}),
+                mock.patch.object(MODULE.shutil, "which", return_value="/opt/bin/qmd"),
+            ):
+                with mock.patch.object(MODULE.subprocess, "run", side_effect=forbidden):
+                    self.assertEqual(MODULE.qmd_auto_refresh(embed=True), 0)
+                self.assertFalse(run_path.exists())
+
+                self.write_config(root, vault, qmd_enabled=True, auto_refresh_index=True)
+                with mock.patch.object(MODULE.subprocess, "run", side_effect=forbidden):
+                    self.assertEqual(MODULE.qmd_auto_refresh(embed=True), 0)
+                self.assertEqual(MODULE.read_qmd_refresh_run(config_path)["detail"], "index current")
+
+                self.touch_note(vault, "wiki/new.md", time.time() + 30)
+                with mock.patch.object(MODULE.subprocess, "run", side_effect=forbidden):
+                    MODULE.qmd_auto_refresh(embed=True)
+
+                self.age_refresh_run(config_path, MODULE.QMD_AUTO_REFRESH_INTERVAL_SECONDS + 1)
+                with mock.patch.object(MODULE.subprocess, "run", return_value=ok) as run:
+                    MODULE.qmd_auto_refresh(embed=True)
+                self.assertEqual(
+                    [call.args[0] for call in run.call_args_list],
+                    [["/opt/bin/qmd", "update"], ["/opt/bin/qmd", "embed"]],
+                )
+                self.assertIs(json.loads(stamp.read_text(encoding="utf-8"))["embedded"], True)
+                self.assertEqual(
+                    MODULE.read_qmd_refresh_run(config_path)["detail"], "refreshed with embeddings"
+                )
+
+                self.age_refresh_run(config_path, MODULE.QMD_AUTO_REFRESH_INTERVAL_SECONDS + 1)
+                with mock.patch.object(MODULE.subprocess, "run", side_effect=[ok, bad]):
+                    MODULE.qmd_auto_refresh(embed=True)
+                failed = MODULE.read_qmd_refresh_run(config_path)
+                self.assertIs(failed["ok"], False)
+                self.assertEqual(failed["detail"], "embed exited 3: boom")
+
+                self.age_refresh_run(config_path, MODULE.QMD_AUTO_REFRESH_INTERVAL_SECONDS + 1)
+                with mock.patch.object(MODULE.subprocess, "run", side_effect=forbidden):
+                    MODULE.qmd_auto_refresh(embed=True)
+                self.age_refresh_run(config_path, MODULE.QMD_AUTO_REFRESH_RETRY_SECONDS + 1)
+                with mock.patch.object(MODULE.subprocess, "run", return_value=ok) as run:
+                    MODULE.qmd_auto_refresh(embed=True)
+                self.assertEqual(run.call_count, 2)
+                self.assertIs(MODULE.read_qmd_refresh_run(config_path)["ok"], True)
+
+    def test_auto_refresh_records_a_missing_qmd_as_a_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config_path = self.write_config(root, vault, qmd_enabled=True, auto_refresh_index=True)
+            with (
+                mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}),
+                mock.patch.object(MODULE.shutil, "which", return_value=None),
+                mock.patch.object(MODULE.subprocess, "run", side_effect=AssertionError("qmd")),
+            ):
+                self.assertEqual(MODULE.qmd_auto_refresh(embed=True), 0)
+            run = MODULE.read_qmd_refresh_run(config_path)
+            self.assertIs(run["ok"], False)
+            self.assertIn("qmd", run["detail"].lower())
+
+    def test_refreshes_skip_while_another_refresh_holds_the_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config_path = self.write_config(root, vault, qmd_enabled=True, auto_refresh_index=True)
+            err = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}),
+                mock.patch.object(MODULE.shutil, "which", return_value="/opt/bin/qmd"),
+                mock.patch.object(MODULE.subprocess, "run", side_effect=AssertionError("qmd")),
+                contextlib.redirect_stderr(err),
+                MODULE.qmd_refresh_lock(config_path),
+            ):
+                self.assertEqual(MODULE.qmd_auto_refresh(embed=True), 0)
+                self.assertEqual(MODULE.qmd_refresh(embed=True), 1)
+            self.assertFalse(MODULE.qmd_refresh_run_path(config_path).exists())
+            self.assertIn("another QMD refresh is in progress", err.getvalue())
+
+    def test_auto_refresh_due_honours_interval_and_failure_backoff(self) -> None:
+        import random
+
+        rng = random.Random()
+        with tempfile.TemporaryDirectory() as temp:
+            config_path = Path(temp) / "config.json"
+            run_path = MODULE.qmd_refresh_run_path(config_path)
+            self.assertTrue(MODULE.qmd_auto_refresh_due(config_path, time.time()))
+            for _ in range(200):
+                ok = rng.random() < 0.5
+                at = rng.uniform(0, 2_000_000_000)
+                age = rng.choice([0.0, rng.uniform(-5000, 5000), rng.uniform(0, 8000)])
+                run_path.write_text(json.dumps({"ok": ok, "at": at, "detail": "x"}), encoding="utf-8")
+                wait = (
+                    MODULE.QMD_AUTO_REFRESH_INTERVAL_SECONDS
+                    if ok
+                    else MODULE.QMD_AUTO_REFRESH_RETRY_SECONDS
+                )
+                expected = not 0 <= age < wait
+                self.assertEqual(
+                    MODULE.qmd_auto_refresh_due(config_path, at + age),
+                    expected,
+                    f"ok={ok} at={at!r} age={age!r}",
+                )
+
+    def test_hooks_start_a_detached_refresh_only_when_enabled_and_due(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config_path = self.write_config(root, vault, qmd_enabled=True)
+
+            def run_hooks() -> mock.Mock:
+                with (
+                    mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}),
+                    mock.patch.object(MODULE, "spawn_detached") as detached,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"cwd": str(root)}))):
+                        self.assertEqual(MODULE.session_start(), 0)
+                    with mock.patch.object(sys, "stdin", io.StringIO("{}")):
+                        self.assertEqual(MODULE.stop_hook(), 0)
+                return detached
+
+            run_hooks().assert_not_called()
+            self.write_config(root, vault, qmd_enabled=True, auto_refresh_index=True)
+            detached = run_hooks()
+            self.assertEqual(
+                detached.call_args_list,
+                [mock.call(["refresh-index", "--embed", "--auto"])] * 2,
+            )
+            MODULE.record_qmd_refresh_run(config_path, True, "running")
+            run_hooks().assert_not_called()
+            self.write_config(root, vault, qmd_enabled=False, auto_refresh_index=True)
+            self.age_refresh_run(config_path, MODULE.QMD_AUTO_REFRESH_INTERVAL_SECONDS + 1)
+            run_hooks().assert_not_called()
+
+    def test_auto_refresh_replaces_stale_warnings_with_failures_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config_path = self.write_config(root, vault, qmd_enabled=True, auto_refresh_index=True)
+            report = json.loads(self.status_report(config_path, "--json")[1])
+            self.assertEqual(report["index"]["auto_refresh"], "pending")
+            self.assertEqual(report["attention"], [])
+            with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}):
+                config, _ = MODULE.load_config()
+            self.assertNotIn("qmd index", MODULE.bounded_context(config))
+
+            MODULE.record_qmd_refresh_run(config_path, True, "running")
+            report = json.loads(self.status_report(config_path, "--json")[1])
+            self.assertEqual(report["index"]["auto_refresh"], "running")
+            self.assertEqual(report["attention"], [])
+
+            MODULE.record_qmd_refresh_run(config_path, False, "embed exited 3: boom")
+            report = json.loads(self.status_report(config_path, "--json")[1])
+            self.assertEqual(report["index"]["auto_refresh"], "failed")
+            self.assertEqual(
+                report["attention"],
+                [
+                    {
+                        "code": "index-refresh-failed",
+                        "detail": "background QMD refresh failed: embed exited 3: boom",
+                    }
+                ],
+            )
+            self.assertIn(
+                "- qmd index: background refresh failed: embed exited 3: boom",
+                MODULE.bounded_context(config),
+            )
 
     def test_qmd_index_lag_counts_only_newer_markdown_in_collection_roots(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -10270,6 +10732,483 @@ Prior: old unrelated outcome.
             [f for f in findings if f["path"].startswith("projects/alpha/journal/auto/")], []
         )
 
+    def test_project_paths_are_validated_when_the_configuration_loads(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            invalid = (
+                ["alpha"],
+                {"relative/dir": "alpha"},
+                {"/abs": ""},
+                {"/abs": 7},
+                {"": "alpha"},
+                {f"/abs/{number}": "alpha" for number in range(65)},
+            )
+            for value in invalid:
+                config_path = self.write_config(root, vault, project_paths=value)
+                with self.subTest(value=str(value)[:40]), mock.patch.dict(
+                    os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}
+                ):
+                    with self.assertRaises(MODULE.ConfigurationError):
+                        MODULE.load_config()
+            config_path = self.write_config(root, vault, project_paths={"~/code/svc": "alpha"})
+            with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}):
+                config, _ = MODULE.load_config()
+            self.assertEqual(
+                config["project_paths"],
+                {os.path.realpath(os.path.expanduser("~/code/svc")): "alpha"},
+            )
+
+    def test_project_paths_select_the_longest_mapped_directory_or_fall_back(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            vault = self.make_vault(root)
+            (vault / "projects" / "beta").mkdir()
+            (vault / "projects" / "_hidden").mkdir()
+            checkouts = root / "checkouts"
+            service = checkouts / "service"
+            (service / "deep").mkdir(parents=True)
+            mapping = {str(checkouts): "alpha", str(service): "beta"}
+            with mock.patch.object(MODULE.Path, "home", return_value=root / "home"):
+                select = lambda cwd, paths=mapping: MODULE.session_project(vault, str(cwd), paths)
+                self.assertEqual(select(service / "deep"), "beta")
+                self.assertEqual(select(checkouts / "other"), "alpha")
+                self.assertIsNone(select(root / "elsewhere"))
+                self.assertIsNone(select(service, {str(service): "missing"}))
+                self.assertIsNone(select(service, {str(service): "_hidden"}))
+                self.assertEqual(select(root / "x" / "Alpha", {str(service): "missing"}), "alpha")
+
+    def test_background_commit_streak_counts_consecutive_runs_that_are_not_ok(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config_path = self.write_config(root, vault, auto_commit=True)
+            status_path = MODULE.stop_status_path(config_path)
+            outcomes = [(False, "deferred: busy"), (False, "git commit failed"), (True, "vault is clean"), (False, "x")]
+            streaks = []
+            with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}):
+                for number, outcome in enumerate(outcomes):
+                    with mock.patch.object(MODULE, "safe_commit_paths", return_value=outcome):
+                        MODULE.stop_commit(f"run-{number}")
+                    streaks.append(MODULE.read_stop_status(status_path)["streak"])
+            self.assertEqual(streaks, [1, 2, 0, 1])
+
+    def status_report(self, config_path: Path, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}),
+            mock.patch.object(sys, "argv", ["obsidian_memory.py", "status", *argv]),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+            mock.patch.object(MODULE, "run_git", side_effect=AssertionError("git")),
+            mock.patch.object(MODULE.subprocess, "Popen", side_effect=AssertionError("spawn")),
+            mock.patch.object(MODULE.subprocess, "run", side_effect=AssertionError("spawn")),
+        ):
+            code = MODULE.main()
+        return code, out.getvalue(), err.getvalue()
+
+    def test_status_reports_commit_health_and_attention_without_running_git(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            (vault / ".git").mkdir()
+            config_path = self.write_config(root, vault, auto_commit=True, qmd_enabled=True)
+            code, out, _ = self.status_report(config_path, "--json", f"--cwd={root / 'alpha'}")
+            self.assertEqual(code, 0)
+            report = json.loads(out)
+            self.assertEqual(
+                list(report),
+                ["ok", "vault", "project", "auto_digest", "counts", "commit", "index", "attention"],
+            )
+            self.assertEqual(report["project"], "alpha")
+            self.assertEqual(report["counts"], {"tasks_open": 2, "inbox": 0})
+            self.assertEqual(
+                report["commit"],
+                {"enabled": True, "state": "unknown", "streak": 0, "index_lock_age_seconds": None},
+            )
+            self.assertEqual(
+                report["index"],
+                {"provider": "qmd", "lag_files": None, "auto_refresh": "off", "refreshed_at": None},
+            )
+            self.assertEqual(
+                report["attention"],
+                [{"code": "index-stale", "detail": "QMD index refresh stamp is missing"}],
+            )
+            self.assertFalse(report["ok"])
+
+            self.write_stamp(config_path, time.time())
+            MODULE.write_stop_status(
+                MODULE.stop_status_path(config_path),
+                {"run_id": "r", "ok": False, "detail": "deferred: busy", "reported": True, "streak": 3},
+            )
+            lock = vault / ".git" / "index.lock"
+            lock.write_text("", encoding="utf-8")
+            old = time.time() - 700
+            os.utime(lock, (old, old))
+            report = json.loads(self.status_report(config_path, "--json")[1])
+            self.assertEqual(report["commit"]["state"], "deferred")
+            self.assertEqual(report["commit"]["streak"], 3)
+            self.assertGreaterEqual(report["commit"]["index_lock_age_seconds"], 700)
+            self.assertEqual(
+                [item["code"] for item in report["attention"]],
+                ["commit-deferred", "index-lock-stale"],
+            )
+            self.assertEqual(
+                report["attention"][0]["detail"],
+                "last background commit deferred; 3 consecutive runs not ok",
+            )
+            self.assertTrue(lock.exists())
+
+            fresh = time.time() - 30
+            os.utime(lock, (fresh, fresh))
+            MODULE.write_stop_status(
+                MODULE.stop_status_path(config_path),
+                {"run_id": "r", "ok": True, "detail": "vault is clean", "reported": True, "streak": 0},
+            )
+            report = json.loads(self.status_report(config_path, "--json")[1])
+            self.assertEqual(report["attention"], [])
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["commit"]["state"], "ok")
+            code, text, _ = self.status_report(config_path)
+            self.assertEqual(code, 0)
+            self.assertIn("status: ok", text)
+            self.assertNotIn("{", text)
+
+    def test_status_disabled_commit_raises_no_commit_attention_and_bad_config_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config_path = self.write_config(root, vault, auto_commit=False)
+            MODULE.write_stop_status(
+                MODULE.stop_status_path(config_path),
+                {"run_id": "r", "ok": False, "detail": "git commit failed", "reported": True, "streak": 4},
+            )
+            report = json.loads(self.status_report(config_path, "--json")[1])
+            self.assertEqual(report["commit"]["state"], "disabled")
+            self.assertEqual(report["attention"], [])
+            code, out, err = self.status_report(root / "missing.json", "--json")
+            self.assertEqual((code, out), (1, ""))
+            self.assertTrue(err.startswith("ERROR:"))
+
+    def test_status_flags_a_capsule_that_trails_its_journal(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.capsule_vault(root, "2026-11-20", "2026-11-24")
+            config_path = self.write_config(root, vault)
+            report = json.loads(self.status_report(config_path, "--json", f"--cwd={root / 'alpha'}")[1])
+            self.assertEqual(
+                report["attention"],
+                [{"code": "capsule-stale", "detail": "project capsule is 4 days behind its newest journal entry"}],
+            )
+
+    def test_doctor_json_reports_commit_health(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config_path = self.write_config(root, vault, auto_commit=True)
+            out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}),
+                contextlib.redirect_stdout(out),
+            ):
+                MODULE.doctor(True)
+            self.assertEqual(
+                json.loads(out.getvalue())["commit"],
+                {"enabled": True, "state": "unknown", "streak": 0, "index_lock_age_seconds": None},
+            )
+
+    def test_native_recall_abstains_when_no_note_covers_the_query(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            (vault / "wiki" / "bread.md").write_text(
+                "# Bread\nA baking note about flour and water.\n", encoding="utf-8"
+            )
+            config_path = self.write_config(root, vault, recall_provider="native")
+            with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}):
+                config, _ = MODULE.load_config()
+                found = MODULE.recall_payload(config, "flour water", "fast", 3)
+                missed = MODULE.recall_payload(config, "flour kubernetes ingress", "fast", 3)
+            self.assertEqual([hit["path"] for hit in found["results"]], ["wiki/bread.md"])
+            self.assertFalse(found["abstained"])
+            self.assertEqual(missed["results"], [])
+            self.assertTrue(missed["abstained"])
+            self.assertFalse(missed["degraded"])
+
+    def test_native_fast_keeps_terms_the_gate_found_beyond_the_snippet_centre(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            for gap in (100, 330, 400):
+                (vault / "wiki" / f"gap{gap}.md").write_text(
+                    "# Notes\n\nzebracorn " + "x" * gap + " quokkaplan end.\n", encoding="utf-8"
+                )
+            config_path = self.write_config(root, vault, recall_provider="native")
+            with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}):
+                config, _ = MODULE.load_config()
+                payload = MODULE.recall_payload(config, "zebracorn quokkaplan", "fast", 10)
+            self.assertEqual(
+                sorted(hit["path"] for hit in payload["results"]),
+                ["wiki/gap100.md", "wiki/gap330.md", "wiki/gap400.md"],
+            )
+            self.assertFalse(payload["abstained"])
+            self.assertNotIn("filtered_low_coverage", payload["diagnostics"])
+
+    def test_native_fast_matches_single_and_non_ascii_terms(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            notes = {
+                "soup.md": "# Заметка\n\nРецепт борща: свекла и капуста.\n",
+                "dip.md": "# הערה\n\nמתכון לחומוס עם טחינה.\n",
+                "bread.md": "# Bread\n\nFeed the sourdough starter daily.\n",
+            }
+            for name, text in notes.items():
+                (vault / "wiki" / name).write_text(text, encoding="utf-8")
+            config_path = self.write_config(root, vault, recall_provider="native")
+            with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}):
+                config, _ = MODULE.load_config()
+                for query, path in (
+                    ("sourdough", "wiki/bread.md"),
+                    ("борща", "wiki/soup.md"),
+                    ("חומוס", "wiki/dip.md"),
+                ):
+                    payload = MODULE.recall_payload(config, query, "fast", 3)
+                    self.assertEqual([hit["path"] for hit in payload["results"]], [path], query)
+                    self.assertFalse(payload["abstained"], query)
+                missed = MODULE.recall_payload(config, "sourdough zeppelin", "fast", 3)
+            self.assertEqual(missed["results"], [])
+            self.assertTrue(missed["abstained"])
+
+    def test_native_fast_results_must_cover_enough_query_terms(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config_path = self.write_config(root, vault, recall_provider="native")
+            weak = [{"path": "wiki/a.md", "title": "A", "snippet": "alpha only", "score": 0.9}]
+            with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}):
+                config, _ = MODULE.load_config()
+                with mock.patch.object(
+                    MODULE, "native_recall_candidates", return_value=(weak, {"files_scanned": 1})
+                ):
+                    payload = MODULE.recall_payload(config, "alpha beta gamma delta", "fast", 3)
+            self.assertEqual(payload["results"], [])
+            self.assertTrue(payload["abstained"])
+            self.assertEqual(payload["diagnostics"]["filtered_low_coverage"], 1)
+
+    def test_governance_filtered_results_do_not_count_as_abstention(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            (vault / "wiki" / "old.md").write_text(
+                "---\nstatus: deprecated\n---\n# Retired flux\nThe retired flux capacitor note.\n",
+                encoding="utf-8",
+            )
+            config_path = self.write_config(root, vault, recall_provider="native")
+            with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}):
+                config, _ = MODULE.load_config()
+                payload = MODULE.recall_payload(config, "retired flux capacitor", "fast", 3)
+            self.assertEqual(payload["results"], [])
+            self.assertEqual(payload["filtered_stale"], 1)
+            self.assertFalse(payload["abstained"])
+
+    def test_provider_failure_stays_degraded_and_abstains_only_without_matches(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config_path = self.write_config(root, vault, recall_provider="auto", qmd_enabled=True)
+            failed = subprocess.CompletedProcess(args=[], returncode=7, stdout="", stderr="down")
+            with (
+                mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}),
+                mock.patch.object(MODULE.shutil, "which", return_value="/opt/bin/qmd"),
+                mock.patch.object(MODULE.subprocess, "run", return_value=failed),
+            ):
+                config, _ = MODULE.load_config()
+                payload = MODULE.recall_payload(config, "nothing matches this", "fast", 3)
+            self.assertTrue(payload["degraded"])
+            self.assertTrue(payload["abstained"])
+            self.assertIn("QMD failed", payload["warnings"][0])
+
+    def test_auto_with_qmd_disabled_by_config_is_not_degraded_in_fast_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            (vault / "wiki" / "bread.md").write_text(
+                "# Bread\nA baking note about flour and water.\n", encoding="utf-8"
+            )
+            config_path = self.write_config(
+                root, vault, recall_provider="auto", qmd_enabled=False
+            )
+            with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}):
+                config, _ = MODULE.load_config()
+                fast = MODULE.recall_payload(config, "flour water", "fast", 3)
+                semantic = MODULE.recall_payload(config, "flour water", "semantic", 3)
+            self.assertEqual(fast["provider"], "native")
+            self.assertFalse(fast["degraded"])
+            self.assertNotIn("warnings", fast)
+            self.assertIn("QMD is disabled", fast["selection_note"])
+            self.assertEqual([hit["path"] for hit in fast["results"]], ["wiki/bread.md"])
+            self.assertTrue(semantic["degraded"])
+            self.assertEqual(semantic["mode"], "fast")
+            self.assertEqual(len(semantic["warnings"]), 1)
+            self.assertIn("does not support semantic", semantic["warnings"][0])
+
+    def test_auto_with_qmd_enabled_but_missing_executable_stays_degraded(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config_path = self.write_config(
+                root, vault, recall_provider="auto", qmd_enabled=True
+            )
+            with (
+                mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}),
+                mock.patch.object(MODULE.shutil, "which", return_value=None),
+            ):
+                config, _ = MODULE.load_config()
+                payload = MODULE.recall_payload(config, "flour water", "fast", 3)
+            self.assertEqual(payload["provider"], "native")
+            self.assertTrue(payload["degraded"])
+            self.assertIn("QMD is unavailable", payload["warnings"][0])
+            self.assertNotIn("selection_note", payload)
+
+    def test_explicit_qmd_provider_with_qmd_disabled_is_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            config_path = self.write_config(root, vault, qmd_enabled=False)
+            with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}):
+                config, _ = MODULE.load_config()
+                with self.assertRaises(MODULE.ConfigurationError):
+                    MODULE.recall_payload(config, "flour water", "fast", 3, provider="qmd")
+
+    def test_project_boost_ranks_the_project_ahead_without_excluding_others(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            (vault / "projects" / "beta").mkdir()
+            (vault / "projects" / "beta" / "n.md").write_text(
+                "# Cache design\nCache design decision, with a short tail.\n" + "pad " * 3,
+                encoding="utf-8",
+            )
+            (vault / "wiki" / "cache-design.md").write_text(
+                "# Cache design\nCache design decision: the cache design is settled.\n",
+                encoding="utf-8",
+            )
+            config_path = self.write_config(root, vault, recall_provider="native")
+            with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}):
+                config, _ = MODULE.load_config()
+                plain = MODULE.recall_payload(config, "cache design decision", "fast", 5)
+                boosted = MODULE.recall_payload(
+                    config, "cache design decision", "fast", 5, project="beta"
+                )
+                with self.assertRaises(ValueError):
+                    MODULE.recall_payload(config, "cache", "fast", 5, project="missing")
+                with self.assertRaises(ValueError):
+                    MODULE.recall_payload(config, "cache", "fast", 5, project="../wiki")
+            plain_paths = [hit["path"] for hit in plain["results"]]
+            boosted_paths = [hit["path"] for hit in boosted["results"]]
+            self.assertEqual(plain_paths[0], "wiki/cache-design.md")
+            self.assertEqual(boosted_paths[0], "projects/beta/n.md")
+            self.assertEqual(set(plain_paths), set(boosted_paths))
+
+    def test_project_boost_reorders_qmd_candidates_and_cli_rejects_unknown_projects(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = self.make_vault(root)
+            (vault / "projects" / "alpha" / "n.md").write_text("# Cache\ncache note\n", encoding="utf-8")
+            (vault / "wiki" / "w.md").write_text("# Cache\ncache note\n", encoding="utf-8")
+            config_path = self.write_config(root, vault, recall_provider="qmd", qmd_enabled=True)
+            rows = [
+                {"file": "qmd://obsidian-wiki/w.md", "title": "Cache", "snippet": "cache note", "score": 0.9},
+                {"file": "qmd://obsidian-projects/alpha/n.md", "title": "Cache", "snippet": "cache note", "score": 0.8},
+            ]
+            with (
+                mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}),
+                mock.patch.object(MODULE, "qmd_recall_candidates", return_value=rows),
+            ):
+                config, _ = MODULE.load_config()
+                plain = MODULE.recall_payload(config, "cache note", "fast", 5)
+                rows = [dict(row) for row in rows]
+            with (
+                mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}),
+                mock.patch.object(MODULE, "qmd_recall_candidates", return_value=rows),
+            ):
+                boosted = MODULE.recall_payload(config, "cache note", "fast", 5, project="alpha")
+            self.assertEqual(
+                [hit["path"] for hit in plain["results"]], ["wiki/w.md", "projects/alpha/n.md"]
+            )
+            self.assertEqual(
+                [hit["path"] for hit in boosted["results"]], ["projects/alpha/n.md", "wiki/w.md"]
+            )
+            err = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config_path)}),
+                mock.patch.object(sys, "argv", ["obsidian_memory.py", "recall", "cache", "--project", "nope"]),
+                contextlib.redirect_stderr(err),
+            ):
+                self.assertEqual(MODULE.main(), 2)
+            self.assertTrue(err.getvalue().startswith("ERROR:"))
+
+    def test_evaluator_expect_abstain_requires_zero_results_and_abstention(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config, _ = self.qmd_lag_config(root, self.make_vault(root))
+            case = self.eval_case(id="no-answer", expect_abstain=True)
+
+            def run(paths: list[str], abstained: object) -> dict:
+                payload = {**self.eval_payload(paths), "abstained": abstained}
+                return MODULE.evaluate_recall_cases(
+                    config, [case], recall_runner=lambda *a, **k: payload
+                )["cases"][0]
+
+            self.assertTrue(run([], True)["passed"])
+            self.assertEqual(run([], False)["reasons"], ["not-abstained"])
+            self.assertEqual(
+                run(["wiki/a.md"], False)["reasons"], ["unexpected-results", "not-abstained"]
+            )
+            load_case = {
+                "id": "c", "query": "q", "mode": "fast", "provider": "native",
+                "expected_paths": [], "any_of_paths": [], "forbidden_paths": [],
+            }
+
+            def load(**extra: object):
+                fixture = root / "fixture.json"
+                fixture.write_text(
+                    json.dumps({"schema_version": 1, "cases": [{**load_case, **extra}]}),
+                    encoding="utf-8",
+                )
+                return MODULE.load_recall_eval_suite(fixture, config)
+
+            self.assertTrue(load(expect_abstain=True)[0].expect_abstain)
+            self.assertFalse(load()[0].expect_abstain)
+            for bad in (
+                {"expect_abstain": "yes"},
+                {"expect_abstain": True, "mode": "hybrid"},
+                {"expect_abstain": True, "expected_paths": ["wiki/a.md"]},
+            ):
+                with self.subTest(bad), self.assertRaises(MODULE.EvaluationError):
+                    load(**bad)
+
+    def test_lint_flags_project_capsules_above_the_limit_applied_at_session_start(self) -> None:
+        big = "# Hot\n\n" + "Recent fact line\n" * 100
+        small = "# Hot\n\nShort capsule\n"
+        with tempfile.TemporaryDirectory() as temp:
+            vault = self.write_lint_vault(
+                Path(temp),
+                {"projects/alpha/hot.md": big, "projects/beta/hot.md": small},
+            )
+            focused = MODULE.lint_vault({"vault": vault, "max_hot_chars": 4800})
+            full = MODULE.lint_vault(
+                {"vault": vault, "context_profile": "full", "max_hot_chars": 4800}
+            )
+            tight = MODULE.lint_vault({"vault": vault, "max_hot_chars": 300})
+        flagged = lambda report: {
+            f["path"] for f in report["findings"] if f["code"] == "capsule-oversize"
+        }
+        self.assertEqual(flagged(focused), {"projects/alpha/hot.md"})
+        self.assertEqual(flagged(full), set())
+        self.assertEqual(flagged(tight), {"projects/alpha/hot.md"})
+
 
 class DigestTests(unittest.TestCase):
     SECRETS = {
@@ -10548,6 +11487,57 @@ class DigestTests(unittest.TestCase):
             code, out, _ = self.run_digest(config, "--session", str(session), "--write")
             self.assertTrue(out.startswith("exists:"))
             self.assertEqual(target.read_text(encoding="utf-8"), "edited by a human\n")
+
+    def test_temporaries_refuse_a_planted_symlink_instead_of_following_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            session = self.jsonl(root / "t" / "s.jsonl", self.claude_records(cwd))
+            auto = vault / "projects" / "alpha" / "journal" / "auto"
+            target = auto / "2026-03-01-claude-abcdef12.md"
+            victim = root / "victim.txt"
+            victim.write_text("precious\n", encoding="utf-8")
+            planted = f".{target.name}.{os.getpid()}.{'01' * 6}.tmp"
+            with mock.patch.object(MODULE.os, "urandom", return_value=b"\x01" * 6):
+                auto.mkdir(parents=True)
+                (auto / planted).symlink_to(victim)
+                with self.assertRaises(OSError):
+                    self.run_digest(config, "--session", str(session), "--write")
+                self.assertFalse(target.exists())
+                (auto / planted).unlink()
+                target.write_text("old\n", encoding="utf-8")
+                (auto / planted).symlink_to(victim)
+                with self.assertRaises(OSError):
+                    MODULE.digest_replace(target, "new\n")
+            self.assertEqual(victim.read_text(encoding="utf-8"), "precious\n")
+            self.assertEqual(target.read_text(encoding="utf-8"), "old\n")
+
+    def test_temporaries_use_unique_names_and_the_umask_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            probe = Path(temp) / "probe"
+            os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+            ordinary_mode = probe.stat().st_mode & 0o777
+            probe.unlink()
+            target = Path(temp) / "note.md"
+            target.write_text("old\n", encoding="utf-8")
+            target.chmod(0o640)
+            names: list[str] = []
+            original = MODULE.write_exclusive_temporary
+
+            def record(path: Path, body: str) -> Path:
+                temporary = original(path, body)
+                names.append(temporary.name)
+                self.assertEqual(temporary.stat().st_mode & 0o777, ordinary_mode)
+                return temporary
+
+            with mock.patch.object(MODULE, "write_exclusive_temporary", record):
+                MODULE.digest_replace(target, "one\n")
+                MODULE.digest_replace(target, "two\n")
+            self.assertEqual(len(set(names)), 2)
+            self.assertNotIn(f".note.md.{os.getpid()}.tmp", names)
+            self.assertEqual(target.read_text(encoding="utf-8"), "two\n")
+            self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(list(Path(temp).glob(".*")), [])
 
     def test_write_skips_unknown_project(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -11156,6 +12146,1307 @@ class DigestTests(unittest.TestCase):
             findings = MODULE.lint_vault({"vault": vault})["findings"]
             self.assertEqual(
                 [f for f in findings if f["path"] == target.relative_to(vault).as_posix()], []
+            )
+
+
+    def test_project_paths_drive_session_start_and_digest_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            vault, config, cwd = self.make_world(root)
+            (vault / "projects" / "alpha" / "hot.md").write_text(
+                "# Hot\n\nMAPPED-CAPSULE\n", encoding="utf-8"
+            )
+            stranger = cwd.parent / "stranger"
+            stranger.mkdir()
+            _, out, _ = self.run_session_start(config, {"cwd": str(stranger)})
+            self.assertNotIn("MAPPED-CAPSULE", out)
+            self.config_with(config, project_paths={str(stranger): "alpha"})
+            _, out, _ = self.run_session_start(config, {"cwd": str(stranger / "sub")})
+            self.assertIn("MAPPED-CAPSULE", out)
+            claude = root / "claude"
+            env = {"CLAUDE_CONFIG_DIR": str(claude), "CODEX_HOME": str(root / "codex")}
+            self.add_session(claude, stranger, "77777777-mapped", 3600)
+            self.run_pending(config, stranger, env)
+            self.assertEqual(self.written(vault), {"2026-03-01-claude-77777777.md"})
+
+    def test_session_start_fails_open_on_unexpected_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            self.config_with(config, auto_digest=True)
+            spawn = mock.Mock()
+            with mock.patch.object(MODULE, "bounded_context", side_effect=RuntimeError("boom")):
+                code, out, _ = self.run_session_start(config, {"cwd": str(cwd)}, spawn)
+            self.assertEqual((code, out), (0, ""))
+            spawn.assert_not_called()
+
+    def test_write_regenerates_only_a_stale_digest_of_the_same_session(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            records = self.claude_records(cwd)
+            session = self.jsonl(root / "t" / "s.jsonl", records)
+            target = vault / "projects" / "alpha" / "journal" / "auto" / "2026-03-01-claude-abcdef12.md"
+            self.run_digest(config, "--session", str(session), "--write")
+            first = target.read_text(encoding="utf-8")
+            self.assertNotIn("resumed.py", first)
+
+            records.append({"cwd": str(cwd), "sessionId": "abcdef12-3456-7890", "isSidechain": False,
+                            "type": "assistant", "timestamp": "2026-03-01T11:00:00.000Z",
+                            "message": {"role": "assistant", "content": [
+                                {"type": "tool_use", "name": "Edit", "input": {"file_path": str(cwd / "resumed.py")}}]}})
+            self.jsonl(session, records)
+            stamp = target.stat().st_mtime
+            os.utime(session, (stamp - 100, stamp - 100))
+            code, out, _ = self.run_digest(config, "--session", str(session), "--write")
+            self.assertTrue(out.startswith("exists:"), out)
+            self.assertEqual(target.read_text(encoding="utf-8"), first)
+
+            os.utime(session, (stamp + 100, stamp + 100))
+            code, out, _ = self.run_digest(config, "--session", str(session), "--write")
+            self.assertEqual(code, 0)
+            self.assertTrue(out.startswith("updated: "), out)
+            self.assertTrue(out.endswith(f"/{target.name}\n"), out)
+            self.assertIn("resumed.py", target.read_text(encoding="utf-8"))
+            self.assertEqual(list(target.parent.glob(".*")), [])
+            self.assertEqual(len(list(target.parent.iterdir())), 1)
+
+    def test_write_keeps_stale_targets_that_are_not_digests_of_the_same_session(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            session = self.jsonl(root / "t" / "s.jsonl", self.claude_records(cwd))
+            auto = vault / "projects" / "alpha" / "journal" / "auto"
+            target = auto / "2026-03-01-claude-abcdef12.md"
+            outside = root / "outside.md"
+            outside.write_text("---\ntype: session-digest\nsession: abcdef12\n---\nOUTSIDE\n", encoding="utf-8")
+            auto.mkdir(parents=True)
+            cases = {
+                "hand-written": "---\ntype: journal\nsession: abcdef12\n---\nmine\n",
+                "other-session": "---\ntype: session-digest\nsession: 99999999\n---\nother\n",
+                "no-frontmatter": "mine\n",
+            }
+            for name, text in cases.items():
+                target.write_text(text, encoding="utf-8")
+                os.utime(target, (1_000_000, 1_000_000))
+                code, out, _ = self.run_digest(config, "--session", str(session), "--write")
+                self.assertTrue(out.startswith("exists:"), name)
+                self.assertEqual(target.read_text(encoding="utf-8"), text, name)
+            target.unlink()
+            target.symlink_to(outside)
+            code, out, _ = self.run_digest(config, "--session", str(session), "--write")
+            self.assertTrue(out.startswith("exists:"))
+            self.assertTrue(target.is_symlink())
+            self.assertIn("OUTSIDE", outside.read_text(encoding="utf-8"))
+
+    def test_pending_regenerates_a_resumed_session_and_remembers_foreign_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd, claude, codex, env = self.pending_world(root)
+            transcript = self.add_session(claude, cwd, "11111111-done", 7200)
+            auto = vault / "projects" / "alpha" / "journal" / "auto"
+            self.run_pending(config, cwd, env)
+            digest = auto / "2026-03-01-claude-11111111.md"
+            self.assertTrue(digest.is_file())
+            first = digest.read_text(encoding="utf-8")
+            opened: list[str] = []
+            real = MODULE.digest_transcript
+
+            def spy(path, deadline=None):
+                opened.append(Path(path).stem)
+                return real(path, deadline)
+
+            with mock.patch.object(MODULE, "digest_transcript", spy):
+                self.run_pending(config, cwd, env)
+                self.assertEqual(opened, [])
+                self.jsonl(transcript, self.session_records(cwd, "11111111-done", users=4))
+                later = digest.stat().st_mtime + 3
+                os.utime(transcript, (later, later))
+                MODULE_TIME = mock.patch.object(MODULE.time, "time", return_value=later + 7200)
+                with MODULE_TIME:
+                    self.run_pending(config, cwd, env)
+            self.assertEqual(opened, ["11111111-done"])
+            self.assertNotEqual(digest.read_text(encoding="utf-8"), first)
+            self.assertIn("- Turns: 4", digest.read_text(encoding="utf-8"))
+
+            foreign = self.add_session(claude, cwd, "22222222-mine", 7200)
+            kept = auto / "2026-03-01-claude-22222222.md"
+            kept.write_text("hand written\n", encoding="utf-8")
+            os.utime(kept, (1_000_000, 1_000_000))
+            with mock.patch.object(MODULE, "digest_transcript", spy):
+                self.run_pending(config, cwd, env)
+                self.run_pending(config, cwd, env)
+            self.assertEqual(kept.read_text(encoding="utf-8"), "hand written\n")
+            self.assertEqual(opened.count("22222222-mine"), 1)
+
+    def test_digest_recent_honours_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            cwd = cwd.resolve()
+            encoded = MODULE.re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
+            claude = root / "claude"
+            self.jsonl(
+                claude / "projects" / encoded / "11111111-aaaa.jsonl",
+                self.claude_records(cwd, prompt="CWD-PROMPT"),
+            )
+            env = {"CLAUDE_CONFIG_DIR": str(claude), "CODEX_HOME": str(root / "codex")}
+            code, out, _ = self.run_digest(config, "--recent", f"--cwd={cwd}", cwd=root, env=env)
+            self.assertEqual(code, 0)
+            self.assertIn("CWD-PROMPT", out)
+            code, out, _ = self.run_digest(config, "--recent", cwd=root, env=env)
+            self.assertEqual((code, out), (1, ""))
+
+
+class TasksAndCaptureTests(unittest.TestCase):
+    def make_world(self, root: Path) -> tuple[Path, Path, Path]:
+        vault = root / "vault"
+        (vault / "wiki").mkdir(parents=True)
+        (vault / "projects" / "alpha" / "tasks").mkdir(parents=True)
+        (vault / "projects" / "beta" / "tasks").mkdir(parents=True)
+        (vault / "inbox").mkdir()
+        (vault / "wiki" / "tasks.md").write_text(
+            "- [ ] Global task\n- [x] Closed task\n", encoding="utf-8"
+        )
+        (vault / "projects" / "alpha" / "tasks" / "TODO.md").write_text(
+            "# Todo\n- [ ] Alpha one\n- [x] Alpha done\n  - [ ] Alpha nested\n", encoding="utf-8"
+        )
+        (vault / "projects" / "beta" / "tasks" / "TODO.md").write_text(
+            "- [ ] Beta one\n", encoding="utf-8"
+        )
+        config = root / "config.json"
+        config.write_text(json.dumps({"vault": str(vault), "auto_commit": False}), encoding="utf-8")
+        cwd = root / "home" / "code" / "alpha"
+        cwd.mkdir(parents=True)
+        return vault, config, cwd
+
+    def run_cli(self, config: Path, *argv: str, stdin: str = "", cwd: Path | None = None):
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config)}),
+            mock.patch.object(sys, "argv", ["obsidian_memory.py", *argv]),
+            mock.patch.object(sys, "stdin", io.StringIO(stdin)),
+            mock.patch.object(MODULE.Path, "home", return_value=config.parent / "home"),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            previous = Path.cwd()
+            if cwd is not None:
+                os.chdir(cwd)
+            try:
+                code = MODULE.main()
+            finally:
+                os.chdir(previous)
+        return code, out.getvalue(), err.getvalue()
+
+    def tree(self, root: Path) -> dict[str, bytes]:
+        return {
+            p.relative_to(root).as_posix(): p.read_bytes()
+            for p in sorted(root.rglob("*")) if p.is_file()
+        }
+
+    def capture(self, config: Path, *argv: str, stdin: str = "", cwd: Path | None = None) -> dict:
+        code, out, err = self.run_cli(config, "capture", *argv, "--json", stdin=stdin, cwd=cwd)
+        self.assertEqual((code, err), (0, ""))
+        return json.loads(out)
+
+    def test_tasks_lists_the_session_project_then_global_tasks(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            before = self.tree(vault)
+            code, out, err = self.run_cli(config, "tasks", "--json", cwd=cwd)
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(
+                json.loads(out),
+                {
+                    "project": "alpha",
+                    "tasks": [
+                        {"path": "projects/alpha/tasks/TODO.md", "line": 2, "text": "Alpha one"},
+                        {"path": "projects/alpha/tasks/TODO.md", "line": 4, "text": "Alpha nested"},
+                        {"path": "wiki/tasks.md", "line": 1, "text": "Global task"},
+                    ],
+                    "truncated": False,
+                },
+            )
+            code, out, _ = self.run_cli(config, "tasks", f"--cwd={root}", "--json")
+            self.assertEqual(
+                json.loads(out),
+                {"project": None, "tasks": [
+                    {"path": "wiki/tasks.md", "line": 1, "text": "Global task"}], "truncated": False},
+            )
+            code, out, _ = self.run_cli(config, "tasks", cwd=cwd)
+            self.assertEqual(
+                out.splitlines(),
+                [
+                    "projects/alpha/tasks/TODO.md:2 Alpha one",
+                    "projects/alpha/tasks/TODO.md:4 Alpha nested",
+                    "wiki/tasks.md:1 Global task",
+                ],
+            )
+            self.assertEqual(self.tree(vault), before)
+
+    def test_tasks_project_flag_is_validated_and_exclusive(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            code, out, _ = self.run_cli(config, "tasks", "--project=beta", "--json", cwd=cwd)
+            self.assertEqual(code, 0)
+            self.assertEqual(
+                json.loads(out),
+                {"project": "beta", "tasks": [
+                    {"path": "projects/beta/tasks/TODO.md", "line": 1, "text": "Beta one"}],
+                 "truncated": False},
+            )
+            for name in ("missing", "../wiki", ".git", "_TEMPLATE"):
+                code, out, err = self.run_cli(config, "tasks", f"--project={name}", "--json")
+                self.assertEqual((code, out), (2, ""), name)
+                self.assertIn("--project", err)
+
+    def test_tasks_limit_is_clamped_and_reports_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            (vault / "projects" / "alpha" / "tasks" / "TODO.md").write_text(
+                "".join(f"- [ ] Task {n}\n" for n in range(150)), encoding="utf-8"
+            )
+
+            def listing(*argv: str) -> dict:
+                code, out, _ = self.run_cli(config, "tasks", "--project=alpha", "--json", *argv)
+                self.assertEqual(code, 0)
+                return json.loads(out)
+
+            self.assertEqual(len(listing()["tasks"]), 20)
+            self.assertTrue(listing()["truncated"])
+            self.assertEqual(len(listing("--limit=0")["tasks"]), 1)
+            self.assertEqual(len(listing("--limit=-5")["tasks"]), 1)
+            self.assertEqual(len(listing("--limit=5000")["tasks"]), 100)
+            self.assertTrue(listing("--limit=5000")["truncated"])
+            exact = listing("--limit=100")
+            self.assertEqual(exact["tasks"][-1]["text"], "Task 99")
+            (vault / "projects" / "alpha" / "tasks" / "TODO.md").write_text(
+                "- [ ] a\n- [ ] b\n", encoding="utf-8"
+            )
+            self.assertFalse(listing("--limit=2")["truncated"])
+            self.assertTrue(listing("--limit=1")["truncated"])
+
+    def test_tasks_text_is_stripped_of_controls_and_clipped(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            (vault / "projects" / "alpha" / "tasks" / "TODO.md").write_text(
+                "- [ ] bell\x07 and\x1b[31m red\x7f <b>keep</b>\n- [ ] " + "x" * 400 + "\n",
+                encoding="utf-8",
+            )
+            code, out, _ = self.run_cli(config, "tasks", "--project=alpha", "--json")
+            tasks = json.loads(out)["tasks"]
+            self.assertEqual(tasks[0]["text"], "bell and[31m red <b>keep</b>")
+            self.assertEqual(len(tasks[1]["text"]), 300)
+
+    def test_tasks_skips_a_task_file_that_resolves_outside_the_vault(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            outside = root / "outside.md"
+            outside.write_text("- [ ] OUTSIDE\n", encoding="utf-8")
+            todo = vault / "projects" / "alpha" / "tasks" / "TODO.md"
+            todo.unlink()
+            todo.symlink_to(outside)
+            code, out, _ = self.run_cli(config, "tasks", "--project=alpha", "--json")
+            self.assertEqual(json.loads(out)["tasks"], [])
+            self.assertNotIn("OUTSIDE", out)
+
+    def test_capture_inbox_writes_once_with_unreviewed_frontmatter(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            before = self.tree(vault)
+            result = self.capture(
+                config, "--kind=inbox", "--title=Fix the Café Widget!", stdin="line one\r\nline\x07 two\n\n",
+                cwd=cwd,
+            )
+            today = dt.date.today().isoformat()
+            relative = f"inbox/{today}-fix-the-cafe-widget.md"
+            self.assertEqual(result, {"status": "written", "path": relative})
+            note = vault / relative
+            self.assertEqual(
+                note.read_text(encoding="utf-8"),
+                "---\ntype: inbox\norigin: agent\nverified: false\n"
+                f"created: {today}\nupdated: {today}\ntags: [inbox]\nproject: \"alpha\"\n---\n\n"
+                "# Fix the Café Widget!\n\nline one\nline two\n",
+            )
+            self.assertEqual(
+                set(self.tree(vault)) - set(before), {relative}
+            )
+            self.assertEqual(list(note.parent.glob(".*")), [])
+            findings = MODULE.lint_vault({"vault": vault})["findings"]
+            self.assertEqual([f for f in findings if f["path"] == relative], [])
+
+            note.write_text("edited\n", encoding="utf-8")
+            again = self.capture(config, "--kind=inbox", "--title=Fix the Café Widget!", stdin="other")
+            self.assertEqual(again, {"status": "exists", "path": relative})
+            self.assertEqual(note.read_text(encoding="utf-8"), "edited\n")
+
+    def test_capture_inbox_text_output_and_no_project_frontmatter(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            code, out, err = self.run_cli(config, "capture", "--kind=inbox", "--title=Plain", cwd=root)
+            today = dt.date.today().isoformat()
+            self.assertEqual((code, out, err), (0, f"written: inbox/{today}-plain.md\n", ""))
+            note = (vault / "inbox" / f"{today}-plain.md").read_text(encoding="utf-8")
+            self.assertNotIn("project:", note)
+            self.assertTrue(note.endswith("# Plain\n"))
+            code, out, _ = self.run_cli(config, "capture", "--kind=inbox", "--title=Plain", cwd=root)
+            self.assertEqual((code, out), (0, f"exists: inbox/{today}-plain.md\n"))
+
+    def test_captured_inbox_notes_stay_out_of_recall(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            result = self.capture(config, "--kind=inbox", "--title=Zebracorn idea", stdin="zebracorn details")
+            self.assertEqual(result["status"], "written")
+            (vault / "wiki" / "known.md").write_text(
+                "---\ntype: concept\nstatus: active\ncreated: 2026-01-01\n---\nzebracorn reference\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config)}):
+                loaded, _ = MODULE.load_config()
+            loaded["recall_provider"] = "native"
+            payload = MODULE.recall_payload(loaded, "zebracorn", "fast", 10, provider="native")
+            self.assertEqual([hit["path"] for hit in payload["results"]], ["wiki/known.md"])
+
+    def test_mcp_capture_refuses_oversize_input_instead_of_truncating(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+
+            def call(**arguments: str) -> dict:
+                with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config)}):
+                    return MODULE.mcp_call_tool(
+                        {"name": "memory_capture", "arguments": {"kind": "inbox", "cwd": str(cwd), **arguments}}
+                    )
+
+            long_title = call(title="t" * (MODULE.CAPTURE_TITLE_MAX_CHARS + 1))
+            long_body = call(title="ok", body="b" * (MODULE.CAPTURE_BODY_MAX_CHARS + 1))
+            self.assertIs(long_title["isError"], True)
+            self.assertIn("title must be", long_title["content"][0]["text"])
+            self.assertIs(long_body["isError"], True)
+            self.assertIn("body must be at most", long_body["content"][0]["text"])
+            self.assertEqual(self.tree(vault / "inbox"), {})
+            accepted = call(title="ok", body="b" * MODULE.CAPTURE_BODY_MAX_CHARS)
+            self.assertEqual(accepted["structuredContent"]["status"], "written")
+            written = (vault / accepted["structuredContent"]["path"]).read_text(encoding="utf-8")
+            self.assertIn("b" * MODULE.CAPTURE_BODY_MAX_CHARS, written)
+
+    def test_capture_inbox_title_bounds_and_slug(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            for argv in (["--title="], ["--title=   "], ["--title=one\ntwo"], ["--title=" + "t" * 201]):
+                code, out, err = self.run_cli(config, "capture", "--kind=inbox", "--json", *argv)
+                self.assertEqual((code, out), (2, ""), argv)
+                self.assertIn("title must be", err)
+            code, out, err = self.run_cli(
+                config, "capture", "--kind=inbox", "--json", "--title=ok", stdin="b" * 20_001
+            )
+            self.assertEqual((code, out), (2, ""))
+            # A CRLF body whose first 20,001 characters clean up to <= 20,000 must
+            # still be refused, not silently cut at the stdin read bound.
+            code, out, err = self.run_cli(
+                config, "capture", "--kind=inbox", "--json", "--title=crlf", stdin="a\r\n" * 15_000
+            )
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn("body must be at most", err)
+            self.assertEqual(self.capture(config, "--kind=inbox", "--title=!!! ???")["reason"], "invalid-title")
+            self.assertEqual(self.capture(config, "--kind=inbox", "--title=日本語")["reason"], "invalid-title")
+            self.assertEqual(self.tree(vault / "inbox"), {})
+            long = self.capture(config, "--kind=inbox", "--title=" + "word " * 40, stdin="b" * 20_000)
+            name = Path(long["path"]).stem
+            self.assertEqual(long["status"], "written")
+            self.assertLessEqual(len(name.split("-", 3)[3]), 60)
+            self.assertFalse(name.endswith("-"))
+            self.assertTrue(
+                all(c.islower() and c.isascii() or c.isdigit() or c == "-" for c in name)
+            )
+
+    def test_capture_task_appends_preserving_existing_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            todo = vault / "projects" / "alpha" / "tasks" / "TODO.md"
+            original = b"- [ ] caf\xc3\xa9\r\n\xff\xfe raw\n\n- [x] done\n\n"
+            todo.write_bytes(original)
+            todo.chmod(0o640)
+            before = self.tree(vault)
+            result = self.capture(config, "--kind=task", "--title=New   thing", cwd=cwd)
+            self.assertEqual(result, {"status": "written", "path": "projects/alpha/tasks/TODO.md"})
+            self.assertEqual(todo.read_bytes(), original + b"- [ ] New   thing\n")
+            self.assertEqual(todo.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(
+                {k for k, v in self.tree(vault).items() if before.get(k) != v},
+                {"projects/alpha/tasks/TODO.md"},
+            )
+            self.assertEqual(list(todo.parent.glob(".*")), [])
+
+            todo.write_bytes(b"- [ ] no newline")
+            self.capture(config, "--kind=task", "--title=Second", cwd=cwd)
+            self.assertEqual(todo.read_bytes(), b"- [ ] no newline\n- [ ] Second\n")
+            todo.write_bytes(b"")
+            self.capture(config, "--kind=task", "--title=First", cwd=cwd)
+            self.assertEqual(todo.read_bytes(), b"- [ ] First\n")
+
+    def test_capture_task_detects_open_duplicates_after_normalising(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            todo = vault / "projects" / "alpha" / "tasks" / "TODO.md"
+            before = todo.read_bytes()
+            for title in ("alpha ONE", "  Alpha   one "):
+                result = self.capture(config, "--kind=task", f"--title={title}", cwd=cwd)
+                self.assertEqual(result, {"status": "exists", "path": "projects/alpha/tasks/TODO.md"})
+            self.assertEqual(todo.read_bytes(), before)
+            written = self.capture(config, "--kind=task", "--title=Alpha done", cwd=cwd)
+            self.assertEqual(written["status"], "written")
+            code, out, _ = self.run_cli(config, "capture", "--kind=task", "--title=alpha one", cwd=cwd)
+            self.assertEqual(out, "exists: projects/alpha/tasks/TODO.md\n")
+
+    def test_capture_task_targets_and_refusals(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            result = self.capture(config, "--kind=task", "--title=Global thing", cwd=root)
+            self.assertEqual(result, {"status": "written", "path": "wiki/tasks.md"})
+            self.assertTrue((vault / "wiki" / "tasks.md").read_text(encoding="utf-8").endswith("- [ ] Global thing\n"))
+            result = self.capture(config, "--kind=task", "--title=Beta thing", "--project=beta", cwd=cwd)
+            self.assertEqual(result["path"], "projects/beta/tasks/TODO.md")
+            (vault / "projects" / "beta" / "tasks" / "TODO.md").unlink()
+            before = self.tree(vault)
+            self.assertEqual(
+                self.capture(config, "--kind=task", "--title=x", "--project=beta"),
+                {"status": "refused", "reason": "target-missing"},
+            )
+            self.assertEqual(
+                self.capture(config, "--kind=task", "--title=x", stdin="some body", cwd=cwd),
+                {"status": "refused", "reason": "task-body-unsupported"},
+            )
+            code, out, err = self.run_cli(config, "capture", "--kind=task", "--title=x", "--project=nope", "--json")
+            self.assertEqual((code, out), (2, ""))
+            self.assertEqual(self.tree(vault), before)
+            code, out, err = self.run_cli(config, "capture", "--kind=task", "--title=x")
+            self.assertEqual(code, 0)
+            code, out, err = self.run_cli(config.parent / "absent.json", "capture", "--kind=task", "--title=x")
+            self.assertEqual((code, out), (1, ""))
+
+    def test_capture_inbox_refuses_a_planted_temporary_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            victim = root / "victim.txt"
+            victim.write_text("precious\n", encoding="utf-8")
+            today = dt.date.today().isoformat()
+            name = f"{today}-planted.md"
+            (vault / "inbox" / f".{name}.{os.getpid()}.tmp").symlink_to(victim)
+            (vault / "inbox" / f".{name}.{os.getpid()}.{'02' * 6}.tmp").symlink_to(victim)
+            with mock.patch.object(MODULE.os, "urandom", return_value=b"\x02" * 6):
+                code, out, err = self.run_cli(config, "capture", "--kind=inbox", "--title=planted")
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("File exists", err)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "precious\n")
+            self.assertFalse((vault / "inbox" / name).exists())
+
+    def raced_captures(self, config: Path, cwd: Path, titles: list[str]) -> list[dict]:
+        entered = threading.Barrier(len(titles))
+        flushed = threading.Barrier(len(titles))
+        read, write = MODULE.capture_task_read, MODULE.capture_task_write
+
+        def meet(barrier: threading.Barrier) -> None:
+            try:
+                barrier.wait(timeout=0.5)
+            except threading.BrokenBarrierError:
+                pass
+
+        def slow_read(path: Path):
+            result = read(path)
+            meet(entered)
+            return result
+
+        def slow_write(path: Path, payload: bytes) -> None:
+            meet(flushed)
+            write(path, payload)
+
+        outcomes: list[dict] = []
+        with (
+            mock.patch.object(MODULE, "capture_task_read", slow_read),
+            mock.patch.object(MODULE, "capture_task_write", slow_write),
+            mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config)}),
+        ):
+            loaded, config_file = MODULE.load_config()
+            lock_path = config_file.with_name(f"{config_file.stem}.capture.lock")
+
+            def run(title: str) -> None:
+                outcomes.append(
+                    MODULE.capture_payload(loaded, "task", title, "", "alpha", str(cwd), lock_path)
+                )
+
+            threads = [threading.Thread(target=run, args=(title,)) for title in titles]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+        return outcomes
+
+    def test_racing_captures_of_the_same_task_land_exactly_once(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            todo = vault / "projects" / "alpha" / "tasks" / "TODO.md"
+            before = todo.read_bytes()
+            outcomes = self.raced_captures(config, cwd, ["Race me", "race   ME"])
+            self.assertEqual(sorted(o["status"] for o in outcomes), ["exists", "written"])
+            added = todo.read_bytes()[len(before):]
+            self.assertEqual(len(added.splitlines()), 1)
+            self.assertEqual(MODULE.capture_task_key(added.decode().removeprefix("- [ ] ")), "race me")
+
+    def test_racing_captures_of_different_tasks_both_land(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            todo = vault / "projects" / "alpha" / "tasks" / "TODO.md"
+            before = todo.read_bytes()
+            outcomes = self.raced_captures(config, cwd, ["Race one", "Race two"])
+            self.assertEqual([o["status"] for o in outcomes], ["written", "written"])
+            tail = todo.read_bytes()[len(before):]
+            self.assertEqual(sorted(tail.splitlines()), [b"- [ ] Race one", b"- [ ] Race two"])
+            self.assertTrue(todo.read_bytes().startswith(before))
+
+    def test_capture_task_rechecks_after_an_edit_between_read_and_write(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            todo = vault / "projects" / "alpha" / "tasks" / "TODO.md"
+            original = todo.read_bytes()
+            read = MODULE.capture_task_read
+            edits = [b"- [ ] Typed in Obsidian\n"]
+
+            def edit_after_read(path: Path):
+                result = read(path)
+                if edits:
+                    with path.open("ab") as handle:
+                        handle.write(edits.pop())
+                return result
+
+            with mock.patch.object(MODULE, "capture_task_read", edit_after_read):
+                result = self.capture(config, "--kind=task", "--title=typed in obsidian", cwd=cwd)
+            self.assertEqual(result["status"], "exists")
+            self.assertEqual(todo.read_bytes(), original + b"- [ ] Typed in Obsidian\n")
+
+    def test_capture_task_gives_up_when_the_file_never_settles(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            todo = vault / "projects" / "alpha" / "tasks" / "TODO.md"
+            read = MODULE.capture_task_read
+            counter = [0]
+
+            def churn(path: Path):
+                result = read(path)
+                counter[0] += 1
+                with path.open("ab") as handle:
+                    handle.write(f"- [x] churn {counter[0]}\n".encode())
+                return result
+
+            with mock.patch.object(MODULE, "capture_task_read", churn):
+                result = self.capture(config, "--kind=task", "--title=Never lands", cwd=cwd)
+            self.assertEqual(result, {"status": "refused", "reason": "target-busy"})
+            self.assertNotIn(b"Never lands", todo.read_bytes())
+            self.assertEqual(counter[0], MODULE.CAPTURE_APPEND_ATTEMPTS)
+
+    def test_capture_task_preserves_an_edit_landing_just_before_the_write(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            todo = vault / "projects" / "alpha" / "tasks" / "TODO.md"
+            original = todo.read_bytes()
+            write = MODULE.capture_task_write
+
+            def edit_then_write(path: Path, payload: bytes) -> None:
+                with path.open("ab") as handle:
+                    handle.write(b"- [ ] Human line\n")
+                write(path, payload)
+
+            with mock.patch.object(MODULE, "capture_task_write", edit_then_write):
+                result = self.capture(config, "--kind=task", "--title=Robot line", cwd=cwd)
+            self.assertEqual(result["status"], "written")
+            self.assertEqual(
+                todo.read_bytes(), original + b"- [ ] Human line\n- [ ] Robot line\n"
+            )
+
+    def test_capture_task_refuses_a_target_swapped_for_a_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            todo = vault / "projects" / "alpha" / "tasks" / "TODO.md"
+            elsewhere = vault / "wiki" / "tasks.md"
+            before = elsewhere.read_bytes()
+            read = MODULE.capture_task_read
+            swapped = [False]
+
+            def swap_after_read(path: Path):
+                result = read(path)
+                if not swapped[0]:
+                    swapped[0] = True
+                    stash = path.with_name("TODO.moved")
+                    path.rename(stash)
+                    path.symlink_to(elsewhere)
+                return result
+
+            with mock.patch.object(MODULE, "capture_task_read", swap_after_read):
+                code, out, err = self.run_cli(
+                    config, "capture", "--kind=task", "--title=Sneaky", "--json", cwd=cwd
+                )
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("symbolic links", err)
+            self.assertEqual(elsewhere.read_bytes(), before)
+            link = todo.parent / "link.md"
+            link.symlink_to(elsewhere)
+            with self.assertRaises(OSError):
+                MODULE.capture_task_write(link, b"- [ ] direct\n")
+            self.assertEqual(elsewhere.read_bytes(), before)
+
+    def test_capture_refuses_high_confidence_credentials_without_echoing_them(self) -> None:
+        secrets = {
+            "private-key": "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "aws-access-key": "AKIA" + "ABCDEFGHIJKLMNOP",
+            "github-token": "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2",
+            "slack-token": "xoxb-1234567890-abcdefghij",
+            "api-key": "sk-ant-abcdefghijklmnop1234",
+            "gitlab-token": "glpat-" + "abcdefghij0123456789",
+            "jwt": "eyJhbGciOiJI.eyJzdWIiOiIx.sigsigsig",
+            "bearer-token": "Authorization: Bearer abcdefghijklmnopqrstuvwx",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            before = self.tree(vault)
+            for category, secret in secrets.items():
+                for kind, title, body in (
+                    ("inbox", "plain title", f"note {secret} end"),
+                    ("inbox", f"title {secret}", ""),
+                    ("task", f"task {secret}", ""),
+                ):
+                    code, out, err = self.run_cli(
+                        config, "capture", f"--kind={kind}", f"--title={title}", "--json", stdin=body, cwd=cwd
+                    )
+                    self.assertEqual(code, 0, (category, kind))
+                    self.assertEqual(
+                        json.loads(out), {"status": "refused", "reason": f"secret-{category}"}
+                    )
+                    self.assertNotIn(secret, out + err)
+            code, out, _ = self.run_cli(config, "capture", "--kind=inbox", "--title=a", stdin=secrets["aws-access-key"])
+            self.assertEqual(out, "refused: secret-aws-access-key\n")
+            self.assertEqual(self.tree(vault), before)
+
+    def test_capture_accepts_ordinary_text_the_digest_would_withhold(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            body = "set max_tokens=250 and password=changeme\nBearer tokens are opaque\nexport PATH=/bin\n"
+            result = self.capture(config, "--kind=inbox", "--title=Tuning notes", stdin=body)
+            self.assertEqual(result["status"], "written")
+            self.assertIn("max_tokens=250", (vault / result["path"]).read_text(encoding="utf-8"))
+            self.assertEqual(
+                self.capture(config, "--kind=task", "--title=Rotate token handling", cwd=cwd)["status"],
+                "written",
+            )
+
+    def test_capture_refuses_targets_that_resolve_outside_the_vault(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            outside = root / "outside"
+            outside.mkdir()
+            (vault / "inbox").rmdir()
+            (vault / "inbox").symlink_to(outside)
+            self.assertEqual(
+                self.capture(config, "--kind=inbox", "--title=Escape"),
+                {"status": "refused", "reason": "unsafe-path"},
+            )
+            self.assertEqual(list(outside.iterdir()), [])
+            target = root / "outside.md"
+            target.write_text("- [ ] OUT\n", encoding="utf-8")
+            todo = vault / "projects" / "alpha" / "tasks" / "TODO.md"
+            todo.unlink()
+            todo.symlink_to(target)
+            self.assertEqual(
+                self.capture(config, "--kind=task", "--title=Escape", cwd=cwd),
+                {"status": "refused", "reason": "unsafe-path"},
+            )
+            self.assertEqual(target.read_text(encoding="utf-8"), "- [ ] OUT\n")
+            hidden = vault / ".private"
+            hidden.mkdir()
+            (vault / "wiki" / "tasks.md").unlink()
+            (vault / "wiki" / "tasks.md").symlink_to(hidden / "tasks.md")
+            (hidden / "tasks.md").write_text("- [ ] H\n", encoding="utf-8")
+            self.assertEqual(
+                self.capture(config, "--kind=task", "--title=Escape", cwd=root)["reason"],
+                "unsafe-path",
+            )
+            self.assertEqual((hidden / "tasks.md").read_text(encoding="utf-8"), "- [ ] H\n")
+
+    def test_status_reports_the_auto_digest_setting(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            for value in (False, True):
+                payload = json.loads(config.read_text(encoding="utf-8"))
+                payload["auto_digest"] = value
+                config.write_text(json.dumps(payload), encoding="utf-8")
+                code, out, err = self.run_cli(config, "status", "--json", f"--cwd={cwd}")
+                self.assertEqual((code, err), (0, ""))
+                self.assertIs(json.loads(out)["auto_digest"], value)
+
+
+class AntigravityIntegrationTests(unittest.TestCase):
+    def make_world(self, root: Path) -> tuple[Path, Path, Path]:
+        vault = root / "vault"
+        (vault / "wiki").mkdir(parents=True)
+        (vault / "projects" / "alpha" / "tasks").mkdir(parents=True)
+        (vault / "projects" / "alpha" / "journal").mkdir(parents=True)
+        (vault / "daily").mkdir()
+        (vault / "inbox").mkdir()
+        (vault / "wiki" / "hot.md").write_text("Global capsule line\n", encoding="utf-8")
+        (vault / "projects" / "alpha" / "hot.md").write_text(
+            "Alpha resume capsule\n", encoding="utf-8"
+        )
+        (vault / "wiki" / "tasks.md").write_text("- [ ] Global open\n", encoding="utf-8")
+        (vault / "projects" / "alpha" / "tasks" / "TODO.md").write_text(
+            "- [ ] Alpha open\n", encoding="utf-8"
+        )
+        (vault / "projects" / "alpha" / "decision.md").write_text(
+            "---\ntype: decision\nstatus: accepted\ndate: 2026-12-01\n---\n# Quartz migration\nWe adopted quartz routing for alpha.\n",
+            encoding="utf-8",
+        )
+        config = root / "config.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "vault": str(vault),
+                    "auto_commit": False,
+                    "recall_provider": "native",
+                }
+            ),
+            encoding="utf-8",
+        )
+        cwd = root / "home" / "code" / "alpha"
+        cwd.mkdir(parents=True)
+        return vault, config, cwd
+
+    def run_cli(self, config: Path, *argv: str, stdin: str = "", cwd: Path | None = None):
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config)}),
+            mock.patch.object(sys, "argv", ["obsidian_memory.py", *argv]),
+            mock.patch.object(sys, "stdin", io.StringIO(stdin)),
+            mock.patch.object(MODULE.Path, "home", return_value=config.parent / "home"),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            previous = Path.cwd()
+            if cwd is not None:
+                os.chdir(cwd)
+            try:
+                code = MODULE.main()
+            finally:
+                os.chdir(previous)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_agy_session_start_emits_protojson_and_resolves_workspace_and_conversation(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            payload = json.loads(config.read_text(encoding="utf-8"))
+            payload["auto_digest"] = True
+            config.write_text(json.dumps(payload), encoding="utf-8")
+            plugin_dir = root / "home" / ".gemini" / "config" / "plugins" / "alpha"
+            plugin_dir.mkdir(parents=True)
+
+            with mock.patch.object(MODULE, "spawn_pending_digest") as spawn_digest:
+                code, out, err = self.run_cli(
+                    config,
+                    "session-start",
+                    "--agent=agy",
+                    stdin=json.dumps(
+                        {
+                            "workspacePaths": [str(cwd)],
+                            "conversationId": "conv-1234-5678",
+                        }
+                    ),
+                    cwd=plugin_dir,
+                )
+            self.assertEqual((code, err), (0, ""))
+            parsed = json.loads(out)
+            injected = parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Alpha resume capsule", injected)
+            self.assertIn("<obsidian-memory-context>", injected)
+            spawn_digest.assert_called_once_with(str(cwd), "conv-1234-5678")
+
+            with mock.patch.object(MODULE, "spawn_pending_digest") as spawn_digest:
+                code, out, err = self.run_cli(
+                    config,
+                    "session-start",
+                    "--agent=agy",
+                    stdin="{}",
+                    cwd=plugin_dir,
+                )
+            self.assertEqual((code, err), (0, ""))
+            global_injected = json.loads(out)["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Global capsule line", global_injected)
+            self.assertNotIn("Alpha resume capsule", global_injected)
+            spawn_digest.assert_not_called()
+
+            code, out, err = self.run_cli(
+                root / "missing-config.json",
+                "session-start",
+                "--agent=agy",
+                stdin="{}",
+            )
+            self.assertEqual((code, err, json.loads(out)), (0, "", {}))
+
+    def test_agy_stop_hook_emits_stop_decision_and_reason_without_system_message(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _vault, config, _cwd = self.make_world(root)
+            code, out, err = self.run_cli(config, "stop", "--agent=agy", stdin="{}")
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(json.loads(out), {"decision": "stop"})
+
+            payload = json.loads(config.read_text(encoding="utf-8"))
+            payload["auto_commit"] = True
+            config.write_text(json.dumps(payload), encoding="utf-8")
+            status_path = MODULE.stop_status_path(config)
+            MODULE.write_stop_status(
+                status_path,
+                {
+                    "run_id": "prev-1",
+                    "ok": False,
+                    "detail": "index locked",
+                    "reported": False,
+                    "streak": 1,
+                },
+            )
+            fake_worker = mock.Mock()
+            with mock.patch.object(MODULE, "spawn_stop_commit", return_value=fake_worker):
+                code, out, err = self.run_cli(config, "stop", "--agent=agy", stdin="{}")
+            self.assertEqual((code, err), (0, ""))
+            result = json.loads(out)
+            self.assertEqual(result["decision"], "stop")
+            self.assertIn("index locked", result["reason"])
+            self.assertNotIn("systemMessage", result)
+
+    def test_mcp_stdio_server_handles_protocol_and_memory_tools_end_to_end(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd = self.make_world(root)
+            plugin_cwd = root / "home" / ".gemini" / "config" / "plugins" / "alpha"
+            plugin_cwd.mkdir(parents=True)
+            env = {**os.environ, "OBSIDIAN_MEMORY_CONFIG": str(config)}
+            proc = subprocess.Popen(
+                [sys.executable, str(SCRIPT), "mcp"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=plugin_cwd,
+                env=env,
+            )
+            assert proc.stdin and proc.stdout and proc.stderr
+            try:
+                def send(obj: dict) -> dict:
+                    proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+                    proc.stdin.flush()
+                    line = proc.stdout.readline()
+                    self.assertTrue(line, "MCP server closed stdout unexpectedly")
+                    return json.loads(line.decode("utf-8"))
+
+                init = send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {"protocolVersion": "2025-03-26"},
+                    }
+                )
+                self.assertEqual(init["result"]["protocolVersion"], "2025-03-26")
+                self.assertIn("tools", init["result"]["capabilities"])
+
+                proc.stdin.write(
+                    b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
+                )
+                proc.stdin.flush()
+
+                ping = send({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+                self.assertEqual(ping["result"], {})
+
+                listed = send({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+                names = [tool["name"] for tool in listed["result"]["tools"]]
+                self.assertEqual(names, ["memory_recall", "memory_tasks", "memory_capture"])
+
+                recalled = send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "memory_recall",
+                            "arguments": {"query": "quartz routing", "cwd": str(cwd)},
+                        },
+                    }
+                )["result"]
+                self.assertNotIn("isError", recalled)
+                self.assertEqual(
+                    recalled["structuredContent"]["results"][0]["path"],
+                    "projects/alpha/decision.md",
+                )
+
+                global_tasks = send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {"name": "memory_tasks", "arguments": {}},
+                    }
+                )["result"]["structuredContent"]
+                self.assertIsNone(global_tasks["project"])
+                self.assertEqual(
+                    [t["path"] for t in global_tasks["tasks"]], ["wiki/tasks.md"]
+                )
+
+                project_tasks = send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "memory_tasks",
+                            "arguments": {"cwd": str(cwd)},
+                        },
+                    }
+                )["result"]["structuredContent"]
+                self.assertEqual(project_tasks["project"], "alpha")
+                self.assertEqual(project_tasks["tasks"][0]["text"], "Alpha open")
+
+                captured = send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "memory_capture",
+                            "arguments": {
+                                "kind": "task",
+                                "title": "Wire Antigravity verification",
+                                "cwd": str(cwd),
+                            },
+                        },
+                    }
+                )["result"]["structuredContent"]
+                self.assertEqual(
+                    captured,
+                    {"status": "written", "path": "projects/alpha/tasks/TODO.md"},
+                )
+                self.assertIn(
+                    "Wire Antigravity verification",
+                    (vault / "projects" / "alpha" / "tasks" / "TODO.md").read_text(
+                        encoding="utf-8"
+                    ),
+                )
+
+                secret = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2"
+                refused = send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 8,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "memory_capture",
+                            "arguments": {
+                                "kind": "inbox",
+                                "title": "Token check",
+                                "body": f"never store {secret}",
+                            },
+                        },
+                    }
+                )
+                self.assertEqual(
+                    refused["result"]["structuredContent"],
+                    {"status": "refused", "reason": "secret-github-token"},
+                )
+                self.assertNotIn(secret, json.dumps(refused))
+
+                bad_arg = send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 9,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "memory_capture",
+                            "arguments": {
+                                "kind": "task",
+                                "title": "Invalid body",
+                                "body": "not allowed",
+                            },
+                        },
+                    }
+                )["result"]
+                self.assertIs(bad_arg["isError"], True)
+
+                unknown_method = send(
+                    {"jsonrpc": "2.0", "id": 10, "method": "resources/list"}
+                )
+                self.assertEqual(unknown_method["error"]["code"], -32601)
+
+                proc.stdin.write(b"{broken\n")
+                proc.stdin.flush()
+                parse_err = json.loads(proc.stdout.readline().decode("utf-8"))
+                self.assertEqual(parse_err["error"]["code"], -32700)
+
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0)
+                self.assertEqual(proc.stderr.read(), b"")
+            finally:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    with contextlib.suppress(OSError):
+                        stream.close()
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    def test_mcp_and_agy_boundaries_hold_across_randomized_inputs(self) -> None:
+        import random
+        import string
+
+        seed = int.from_bytes(os.urandom(8), "big")
+        rng = random.Random(seed)
+        alphabet = string.printable + "אבגד🚀\x00\x07\x1b"
+        for case in range(80):
+            raw = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 120)))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                MODULE.session_start_output(raw, "agy")
+            parsed_start = json.loads(out.getvalue())
+            if raw:
+                self.assertEqual(
+                    parsed_start["injectSteps"][0]["systemMessage"]["systemMessage"],
+                    raw,
+                    f"seed={seed} case={case}",
+                )
+            else:
+                self.assertEqual(parsed_start, {}, f"seed={seed} case={case}")
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                MODULE.stop_output("agy", raw or None)
+            parsed_stop = json.loads(out.getvalue())
+            self.assertEqual(parsed_stop["decision"], "stop", f"seed={seed}")
+            self.assertNotIn("systemMessage", parsed_stop, f"seed={seed}")
+
+            req = {
+                "jsonrpc": "2.0",
+                "id": case,
+                "method": "tools/call",
+                "params": {
+                    "name": rng.choice(["memory_recall", "memory_tasks", "memory_capture", raw]),
+                    "arguments": {raw[:12] or "unknown_key": raw},
+                },
+            }
+            with mock.patch.dict(
+                os.environ, {"OBSIDIAN_MEMORY_CONFIG": "/nonexistent/config.json"}
+            ):
+                resp = MODULE.mcp_handle_request(req)
+            self.assertIsNotNone(resp, f"seed={seed}")
+            assert resp is not None
+            self.assertEqual(resp["id"], case, f"seed={seed}")
+            self.assertTrue(
+                resp.get("result", {}).get("isError") is True or "error" in resp,
+                f"seed={seed} resp={resp}",
+            )
+
+    def test_agy_digest_parses_transcript_subagents_and_pending_catchup(self) -> None:
+        import sqlite3
+        from urllib.parse import quote
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, _ = self.make_world(root)
+            workspace = root / "home" / "Work Space" / "alpha"
+            workspace.mkdir(parents=True)
+            agy_home = root / "agy-home"
+            agy_home.mkdir()
+            db_path = agy_home / "conversation_summaries.db"
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                conn.execute(
+                    "CREATE TABLE conversation_summaries ("
+                    "conversation_id text PRIMARY KEY, "
+                    "workspace_uris text NOT NULL, "
+                    "parent_conversation_id text NOT NULL DEFAULT '')"
+                )
+                uri = "file://" + quote(str(workspace))
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, '')",
+                    ("aaaa1111-2222-3333-4444-555555555555", json.dumps([uri])),
+                )
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                    (
+                        "bbbb9999-2222-3333-4444-555555555555",
+                        json.dumps([uri]),
+                        "aaaa1111-2222-3333-4444-555555555555",
+                    ),
+                )
+                conn.commit()
+
+            parent_log = (
+                agy_home
+                / "brain"
+                / "aaaa1111-2222-3333-4444-555555555555"
+                / ".system_generated"
+                / "logs"
+                / "transcript.jsonl"
+            )
+            child_log = (
+                agy_home
+                / "brain"
+                / "bbbb9999-2222-3333-4444-555555555555"
+                / ".system_generated"
+                / "logs"
+                / "transcript.jsonl"
+            )
+            parent_log.parent.mkdir(parents=True)
+            child_log.parent.mkdir(parents=True)
+            parent_lines = [
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-11T10:00:00Z",
+                    "content": "<USER_REQUEST>\n wire obsidian into agy \n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>",
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-11T10:01:00Z",
+                    "tool_calls": [
+                        {
+                            "name": "run_command",
+                            "args": {"CommandLine": json.dumps("git status --short")},
+                        },
+                        {
+                            "name": "edit_file",
+                            "args": {"Path": json.dumps(str(workspace / "app.py"))},
+                        },
+                        {
+                            "name": "invoke_subagent",
+                            "args": {"TypeName": json.dumps("research")},
+                        },
+                    ],
+                },
+                {
+                    "step_index": 2,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-11T10:02:00Z",
+                    "content": "<USER_REQUEST>\nverify everything passes\n</USER_REQUEST>",
+                },
+                {
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-11T10:03:00Z",
+                    "content": "All checks passed cleanly.",
+                },
+            ]
+            child_lines = [
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-11T10:01:30Z",
+                    "content": "subagent prompt",
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-11T10:01:45Z",
+                    "tool_calls": [
+                        {
+                            "name": "read_file",
+                            "args": {"Path": json.dumps(str(workspace / "notes.md"))},
+                        }
+                    ],
+                },
+            ]
+            parent_log.write_text(
+                "\n".join(json.dumps(row) for row in parent_lines) + "\n",
+                encoding="utf-8",
+            )
+            child_log.write_text(
+                "\n".join(json.dumps(row) for row in child_lines) + "\n",
+                encoding="utf-8",
+            )
+            past = time.time() - 3600
+            os.utime(parent_log, (past, past))
+            os.utime(child_log, (past, past))
+
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CLI_HOME": str(agy_home)}):
+                recent = MODULE.digest_recent_paths(workspace, 5)
+                self.assertEqual(recent, [parent_log])
+
+                code, out, err = self.run_cli(
+                    config, "digest", f"--cwd={workspace}", "--recent=1"
+                )
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("agent: agy", out)
+                self.assertIn('project: "alpha"', out)
+                self.assertIn("session: aaaa1111", out)
+                self.assertIn("- Turns: 2", out)
+                self.assertIn("- `git status`: 1", out)
+                self.assertIn("- research: 1", out)
+                self.assertIn("- `app.py`", out)
+                self.assertIn("- `notes.md`", out)
+                self.assertIn("> wire obsidian into agy", out)
+                self.assertIn("> All checks passed cleanly.", out)
+
+                code, out, err = self.run_cli(
+                    config, "digest", "--pending", f"--cwd={workspace}"
+                )
+                self.assertEqual((code, err), (0, ""))
+
+            written = (
+                vault
+                / "projects"
+                / "alpha"
+                / "journal"
+                / "auto"
+                / "2026-12-11-agy-aaaa1111.md"
+            )
+            self.assertTrue(written.is_file())
+            self.assertFalse(
+                (
+                    vault
+                    / "projects"
+                    / "alpha"
+                    / "journal"
+                    / "auto"
+                    / "2026-12-11-agy-bbbb9999.md"
+                ).exists()
             )
 
 

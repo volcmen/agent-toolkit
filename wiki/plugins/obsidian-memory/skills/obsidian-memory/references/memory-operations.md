@@ -8,6 +8,10 @@ Markdown/Git is the recovery authority. No vault content is mirrored to Hermes
 or another external memory provider. QMD HTTP/MCP, project-local configuration,
 external source paths, and custom model URIs are not enabled.
 
+Before section 1, set `auto_refresh_index` to `false` in that config so no
+background refresh touches the index during the procedure; restore it only after
+section 6 or a finished rollback.
+
 ## 1. Repository gates
 
 From the workspace root, validate repository behavior before any installation:
@@ -59,7 +63,9 @@ Run semantic discovery maintenance deliberately, never from a lifecycle hook:
 python3 "<plugin-root>/scripts/obsidian_memory.py" refresh-index --embed
 ```
 
-Lifecycle hooks never run QMD model/index work, evaluator, or audit.
+Lifecycle hooks never run QMD model/index work, evaluator, or audit inline.
+With `auto_refresh_index` on they only start the detached, locked, throttled
+`refresh-index --embed --auto`, which is why it stays off during this procedure.
 
 ## 6. Repeat proof
 

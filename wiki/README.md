@@ -1,7 +1,7 @@
 # Personal Wiki integration
 
 This project is the canonical source for the Obsidian knowledge and durable
-memory integration shared by Codex and Claude Code.
+memory integration shared by Codex, Claude Code, and Antigravity (`agy`).
 
 The marketplace itself is workspace-wide: this project owns
 `plugins/obsidian-memory/` and nothing else about distribution. See
@@ -11,9 +11,11 @@ The marketplace itself is workspace-wide: this project owns
 ## Layout
 
 - `ARCHITECTURE.md`: lifecycle, trust boundaries, and source map.
-- `plugins/obsidian-memory`: dual-agent plugin source.
+- `plugins/obsidian-memory`: cross-agent plugin source: the CLI, the skills, the
+  Claude Code mod (`hooks/`), the Codex hooks (`codex/hooks.json`), and the
+  Antigravity bundle templates (`antigravity/`).
 - `scripts/check.py`: read-only local and CI validation.
-- `scripts/install.py`: configure and install both agent integrations.
+- `scripts/install.py`: configure and install all three agent integrations.
 - `scripts/update.py`: validate, refresh, and reinstall updated plugin versions.
 
 ## Install
@@ -25,9 +27,12 @@ python3 scripts/install.py --vault "/absolute/path/to/Obsidian Vault"
 The installer:
 
 1. Creates the local vault configuration.
-2. Symlinks the canonical policy into Claude Code's dedicated rules directory
-   and maintains a marked policy block in Codex's global `AGENTS.md`, preserving
-   unrelated personal guidance.
+2. Symlinks the canonical policy into Claude Code's dedicated rules directory,
+   maintains a marked policy block in Codex's global `AGENTS.md` (preserving
+   unrelated personal guidance), and stages the native Antigravity plugin bundle
+   under `~/.gemini/config/plugins/obsidian-memory/` (linking `skills/`,
+   `rules/AGENTS.md`, and `scripts/obsidian_memory.py`, with `hooks.json` and
+   `mcp_config.json`).
 3. If the upstream `claude-obsidian` marketplace is present, symlinks its
    skill collection into Codex so upstream skill updates are shared live.
 4. Removes the superseded legacy global Claude hooks after backing up settings.
@@ -39,9 +44,80 @@ Use `--skip-upstream-skill-link` when the upstream Claude plugin should remain
 Claude-only. The link never copies or forks those skills: its target remains
 the marketplace checkout managed by Claude Code.
 
+Claude Code receives the plugin from the marketplace and runs its lifecycle as
+a mod (`hooks/mod.json` lists `hooks/register.ts`); the installer's policy
+symlink is the only other Claude-side piece. The plugin deliberately has no
+`hooks/hooks.json`, because Claude Code would load it beside the mod. Edits to
+the plugin reach the installed copy only after
+`python3 scripts/plugins.py install --force` from the workspace root.
+
 Codex requires a one-time review of new or changed command hooks. Open `/hooks`,
-inspect the two `obsidian-memory` commands, and trust them. Trust is tied to the
-hook definition, so changed hooks require a new review.
+inspect the two `obsidian-memory` commands declared in `codex/hooks.json`, and
+trust them. Trust is tied to the hook definition, so changed hooks require a new
+review.
+
+Antigravity (`agy`) automatically discovers `~/.gemini/config/plugins/obsidian-memory/`,
+loading `obsidian-memory` and `global-memory` skills, `rules/AGENTS.md`, the
+`SessionStart` and `Stop` hooks (`--agent agy`), and the `mem` stdio MCP server
+(`obsidian_memory.py mcp`), which exposes `memory_recall`, `memory_tasks`, and
+`memory_capture` on the host outside the terminal command sandbox. If you run
+`agy --sandbox` and want shell commands or unprompted direct Markdown writes in
+the vault, add `write_file(/absolute/path/to/Obsidian Vault)`,
+`write_file(~/.config/obsidian-memory)`, and `write_file(~/.cache/qmd)` (with
+absolute paths) to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`.
+
+## Claude Code mod
+
+The mod runs the same CLI verbs as the Codex hooks and adds:
+
+- The session capsule, delivered as one named context block.
+- Tools `memory_recall` (always listed), `memory_tasks`, and `memory_capture`
+  (deferred), named `mcp__obsidian-memory__<name>`. Like any tool they need a
+  permission grant: allow them when Claude Code asks, or add the three names to
+  your Claude Code permission rules.
+- The `/obsidian` command: `/obsidian [status | recall <query> | tasks
+  [project] | doctor | save]`. Without an argument it shows `status`; `save`
+  asks the agent to write a journal checkpoint.
+- A status line that shows the first `status` attention row, for example a
+  deferred commit or an `index.lock` older than ten minutes, and nothing
+  otherwise. These warnings are not sent to the model.
+- A commit after every turn of the main conversation, and once more at session
+  end. Both run the `stop` verb, which commits only when `auto_commit` is
+  enabled.
+- Optional automatic recall. The plugin option `autoRecall` is `off` by
+  default. With `strict`, a typed prompt of at least 24 characters and four
+  words starts a fast recall and the mod appends at most three precision-filtered hits, marked as
+  untrusted reference data, beside the prompt. Injected paths are logged to the
+  interface. `autoRecall` is a user option declared in the Claude plugin manifest.
+- With `auto_digest` enabled, a digest of the ended session at session end; the
+  `digest --pending` catch-up at the next start is the backstop.
+
+Inspect memory health from any shell:
+
+```bash
+python3 plugins/obsidian-memory/scripts/obsidian_memory.py status [--cwd DIR] [--json]
+```
+
+`status` reports the session project, open task and inbox counts, commit state
+with its consecutive-failure streak, the age of the vault's `index.lock`, QMD
+index lag with the auto-refresh state, and attention codes (`commit-deferred`,
+`commit-failed`, `index-lock-stale`, `index-stale` when `auto_refresh_index` is
+off, `index-refresh-failed` when it is on, `capsule-stale`). It is read-only and always
+exits 0 once the configuration loads. `tasks [--project NAME] [--limit N]
+[--json]` lists open tasks, and `capture --kind inbox|task` writes one inbox
+note or task line; its limits and refusals are in the
+[vault layout reference](plugins/obsidian-memory/skills/obsidian-memory/references/vault-layout.md#capture)
+and the design in [the architecture](ARCHITECTURE.md#lifecycle).
+
+To map a working directory to a vault project whose folder name differs from
+the directory name, add `project_paths` to the local configuration:
+
+```json
+{ "project_paths": { "~/code/example-service": "example" } }
+```
+
+The nearest listed directory (the session directory or a parent) wins when the
+target project folder exists; otherwise the folder-name match applies.
 
 Auto-commit is disabled by default for new installations. Pass `--auto-commit`
 to preserve the current personal behavior. When enabled, changed Markdown notes
@@ -49,7 +125,7 @@ under `wiki/`, `projects/`, `daily/`, and `inbox/` are committed; dot-private,
 non-Markdown, and unrelated paths remain untouched.
 
 For an explicit, one-off commit of exactly selected Markdown notes, repeat
-`--path`; the Stop hook remains driven only by configured commit paths:
+`--path`; the `stop` verb remains driven only by configured commit paths:
 
 ```bash
 python3 plugins/obsidian-memory/scripts/obsidian_memory.py commit \
@@ -58,9 +134,10 @@ python3 plugins/obsidian-memory/scripts/obsidian_memory.py commit \
 ```
 
 Parallel memory writers coordinate through a repository-local advisory lock.
-The Stop hook commits in a background process that waits for the lock; if the
-repository stays busy or the commit fails, the next Stop reports it once, and
-any later Stop or explicit `commit` retries. The explicit command does not
+The `stop` verb (the Codex `Stop` hook, or the Claude mod after a vault-writing
+turn and at session end) commits in a background process that waits for the
+lock; if the repository stays busy or the commit fails, the next `stop` reports
+it once, and any later `stop` or explicit `commit` retries. The explicit command does not
 wait and returns nonzero when deferred. Notes remain on disk.
 
 If `index.lock` remains after an interrupted Git operation, first check whether
@@ -70,14 +147,17 @@ removing it, then retry the commit. The hook does not remove Git-owned locks
 automatically.
 
 Session digests are off by default. `digest --session PATH|--recent [N]` prints a
-deterministic, allow-list outline of a Claude Code or Codex transcript, and
-`--write` stores it create-once under `projects/<project>/journal/auto/`.
-Setting `"auto_digest": true` in the local configuration makes `SessionStart`
-spawn a detached, model-free catch-up that digests up to three finished
-sessions of the current project; the hook itself only spawns. Digests are
+deterministic, allow-list outline of a Claude Code, Codex, or Antigravity
+transcript, and
+`--write` stores it under `projects/<project>/journal/auto/`, create-once; an
+existing digest is regenerated only when its transcript is newer and the note
+is a `session-digest` of the same session. `--cwd DIR` selects the directory
+for `--recent`. Setting `"auto_digest": true` in the local configuration makes
+`session-start` spawn a detached, model-free catch-up that digests up to three
+finished sessions of the current project; the spawn is all it does. Digests are
 excluded from recall unless `recall --include-digests` is passed.
 
-Start new Claude Code and Codex threads after installation.
+Start new Claude Code, Codex, and Antigravity threads after installation.
 
 For an existing local configuration, refresh only the project-owned guidance
 without rewriting `config.json`:
@@ -108,11 +188,13 @@ Run the non-mutating gate during development:
 python3 scripts/check.py
 ```
 
-It checks Python syntax, manifests, marketplace metadata, the shared hook
-contract, safe configuration defaults, memory-governance invariants, the
+It checks Python syntax, manifests, marketplace metadata, the Codex hook
+declaration and the Claude mod layout, safe configuration defaults, memory-governance invariants, the
 behavioral and retrieval-contract evaluation schemas, relative documentation
-links, and the unit suite using only the Python standard library. CI runs the
-same command. The checked recall-eval example is validated, not executed. The
+links, and the unit suite using only the Python standard library. The Claude mod tests in `plugins/obsidian-memory/tests/mod` import
+`claude-code/testing`, so they run only through `claude plugin test` (below), not plain `bun test`. CI runs the same command. When the `claude` CLI is installed it also runs
+`claude plugin validate` and `claude plugin test` on the plugin; without it the
+gate prints a skip notice. The checked recall-eval example is validated, not executed. The
 behavioral cases in `plugins/obsidian-memory/evals/memory-evals.json` are also
 validated for shape, never executed; running them is a manual review activity
 described in
@@ -148,7 +230,9 @@ project-registry entry is only a compact stable pointer.
 This feature adds no new controller, database, or automatic-learning dependency.
 Session startup receives a startup route only, with no global record bodies.
 Private and restricted records stay excluded unless the user requests a narrow,
-explicit sensitive recall.
+explicit sensitive recall. Each global record's `owner` must equal the
+configuration key `global_owner` (default `david`); set it in the local
+configuration when the vault belongs to someone else.
 
 QMD 2.8.3 is a Bun-owned, local derived accelerator. Its caches and embeddings
 are disposable: Markdown and Git are the recovery authority. No vault content
@@ -182,7 +266,8 @@ only to one unique safe match. Missing, ambiguous, cyclic, private,
 out-of-root, and out-of-scope routes fail closed.
 
 The default provider works without setup. Restrict a query to a known project
-when possible:
+when possible, or pass `--project NAME` to rank that project's notes first
+without excluding others:
 
 ```bash
 python3 plugins/obsidian-memory/scripts/obsidian_memory.py recall "project registry" --scope wiki/global/records/project-registry
@@ -234,7 +319,7 @@ recall roots, QMD collection names, and QMD root mappings, with 120-character
 names and 1,000-character relative paths.
 
 Both commands are read-only, manual operations and are absent from the
-`SessionStart` and `Stop` hooks. They never fix or rename notes, delete history,
+lifecycle hooks and mod handlers. They never fix or rename notes, delete history,
 refresh or embed QMD, or commit changes. The framework-neutral
 `evals/memory-evals.json` remains the separate agent-behavior suite and is not
 automatically graded by `evaluate`. Use QMD's `qmd bench` for raw engine
@@ -293,8 +378,10 @@ is the authoritative exact command sequence, including rollback guards.
    python3 plugins/obsidian-memory/scripts/obsidian_memory.py refresh-index --embed
    ```
 
-Lifecycle hooks never run QMD model/index work, evaluator, or audit. Do not
-put refresh, embedding, evaluation, or audit in `SessionStart` or `Stop`.
+Lifecycle hooks never run QMD model/index work, evaluator, or audit inline.
+The single exception is `auto_refresh_index: true`, where `session-start` and
+`stop` start a detached, locked, throttled `refresh-index --embed --auto`; keep
+it `false` for the whole upgrade or rollback procedure.
 
 To roll back, first use the authoritative operations reference to verify the
 exact default `Index:` SQLite path reported by `qmd status` and move that one
@@ -348,7 +435,10 @@ See [the 2026-08-01 research review](docs/research/2026-08-01-agent-memory-syste
 for the Hermes Agent provider architecture, Hindsight, OpenViking, and other
 systems that informed the design. Their concepts were adapted to the existing
 local-first Markdown trust model; no external runtime or database became
-canonical.
+canonical. The
+[2026-12-15 practices refresh](docs/research/2026-12-15-memory-practices-refresh.md)
+records which checkpoint, knowledge-page, and lint conventions were adopted,
+deferred, or rejected.
 
 ## Update
 
