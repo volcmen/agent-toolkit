@@ -107,7 +107,9 @@ wiki pages or project folders missing from `wiki/index.md` or
   headings include Request, Investigated, or Next steps, or `checkpoint` is in
   its slug); it belongs in a project journal.
 - `project-dormant` (info): a project README with `status: active` and no dated
-  journal or README update in more than 90 days.
+  journal or README update in more than 90 days. Confirm the code is quiet
+  too, then set `status: dormant` (paused, still valid knowledge; set `active`
+  to revive). Dormant projects stay in recall; only `deprecated` reads as stale.
 
 Lint is read-only, never fixes, and is separate from `audit`.
 
@@ -191,7 +193,9 @@ Use one decision per DDR with sections for Status, Context, Decision, Consequenc
 
 Status values are `proposed`, `accepted`, `rejected`, `deprecated`, and `superseded`.
 
-Treat accepted DDRs as immutable. To change one:
+Treat accepted DDRs as immutable. Editorial fixes that leave the decision
+unchanged (a broken link, a typo, a renumber after a numbering collision) are
+allowed; say so in the commit message. To change the decision itself:
 
 1. Create a new sequential DDR.
 2. Mark the old DDR `superseded`.
