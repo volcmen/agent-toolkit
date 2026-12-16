@@ -2326,6 +2326,9 @@ _AUDIT_STATUSES = {
     "deprecated",
     "rejected",
 }
+# Documented project README statuses beyond the governance states; honored only
+# for notes of type project. Global records keep the strict _AUDIT_STATUSES.
+_AUDIT_PROJECT_STATUSES = _AUDIT_STATUSES | {"dormant", "in-progress"}
 _AUDIT_CONFIDENCE = {"low", "medium", "high"}
 GLOBAL_ID_RE = re.compile(
     r"global\.(identity|communication|operating_principle|approval_policy|"
@@ -2435,7 +2438,11 @@ def governance_findings(
                 "status is required for action-driving memory",
             )
         )
-    elif not isinstance(raw_status, str) or status not in _AUDIT_STATUSES:
+    elif not isinstance(raw_status, str) or status not in (
+        _AUDIT_PROJECT_STATUSES
+        if metadata.get("type") == "project"
+        else _AUDIT_STATUSES
+    ):
         findings.append(
             AuditFinding(
                 "error",

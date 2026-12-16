@@ -7550,6 +7550,77 @@ Prior: old unrelated outcome.
                     ],
                 )
 
+    def test_governance_findings_accept_project_statuses_only_for_projects(self) -> None:
+        """Documented project statuses pass for type project and nowhere else."""
+        path = Path("/PRIVATE/ABSOLUTE/audit-note.md")
+        base: dict[str, object] = {
+            "memory_class": "fact",
+            "source": "PRIVATE SOURCE VALUE",
+        }
+        for status in ("dormant", "in-progress"):
+            with self.subTest(branch="project-passes", status=status):
+                self.assertEqual(
+                    MODULE.governance_findings(
+                        path,
+                        "projects/p/README.md",
+                        {**base, "type": "project", "status": status},
+                    ),
+                    [],
+                )
+            for note_type in ("concept", "decision", None):
+                with self.subTest(branch="non-project-fails", status=status, type=note_type):
+                    metadata = {**base, "status": status}
+                    if note_type is not None:
+                        metadata["type"] = note_type
+                    codes = [
+                        f.code
+                        for f in MODULE.governance_findings(
+                            path, "wiki/note.md", metadata
+                        )
+                    ]
+                    self.assertEqual(codes, ["invalid-status"])
+        with self.subTest(branch="project-unknown-status"):
+            codes = [
+                f.code
+                for f in MODULE.governance_findings(
+                    path,
+                    "projects/p/README.md",
+                    {**base, "type": "project", "status": "paused"},
+                )
+            ]
+            self.assertEqual(codes, ["invalid-status"])
+
+    def test_global_record_still_rejects_project_statuses(self) -> None:
+        """The global-record status check stays on the strict vocabulary."""
+        for status in ("dormant", "in-progress"):
+            for note_type in (None, "project"):
+                with self.subTest(status=status, type=note_type):
+                    metadata: dict[str, object] = {
+                        "id": "global.project_registry.agent_toolkit",
+                        "memory_class": "fact",
+                        "scope": "global",
+                        "owner": "david",
+                        "category": "project_registry",
+                        "statement": "Agent Toolkit is the cross-agent workspace.",
+                        "status": status,
+                        "evidence_type": "environment_verified",
+                        "source": ["repository"],
+                        "verified_by": "repository checks",
+                        "confidence": "high",
+                        "stability": "review_periodically",
+                        "sensitivity": "internal",
+                        "observed": "2026-08-27",
+                    }
+                    if note_type is not None:
+                        metadata["type"] = note_type
+                    codes = [
+                        f.code
+                        for f in MODULE.global_record_findings(
+                            "wiki/global/records/project-registry/test.md", metadata
+                        )
+                    ]
+                    self.assertIn("global-invalid-status", codes)
+
     def test_governance_findings_accept_scalar_and_list_provenance(self) -> None:
         """Catches treating a populated provenance list as an empty scalar."""
         private_path = Path("/PRIVATE/ABSOLUTE/provenance.md")
