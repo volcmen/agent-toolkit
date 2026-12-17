@@ -27,6 +27,14 @@ INCIDENT_LATE = (
 )
 
 
+@contextlib.contextmanager
+def isolated(home, **variables):
+    """A process environment where only the given state directory variables exist and HOME is a temporary folder."""
+    kept = {name: value for name, value in os.environ.items() if name not in guard.STATE_DIR_VARIABLES}
+    with mock.patch.dict(os.environ, {**kept, "HOME": home, **variables}, clear=True):
+        yield
+
+
 def matching(table):
     seen = []
 
@@ -111,7 +119,7 @@ class LiveProcesses(unittest.TestCase):
             deadline = time.monotonic() + 5
             while not guard.pgrep(["-f", f"sleep {marker}"]) and time.monotonic() < deadline:
                 time.sleep(0.05)
-            with mock.patch.dict(os.environ, {"DESK_STATE_DIR": state}):
+            with isolated(home=state, DESK_STATE_DIR=state):
                 refused = self.decision(f"pkill -f 'sleep {marker}'")
                 stranger = self.decision(f"pkill -f 'sleep {marker}9'")
         self.assertEqual((refused or {}).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
@@ -122,6 +130,84 @@ class LiveProcesses(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             guard.main(io.StringIO(json.dumps({"tool_input": {"command": command}})))
         return json.loads(out.getvalue()) if out.getvalue() else None
+
+
+def dead_pid():
+    process = subprocess.Popen(["true"])
+    process.wait()
+    return process.pid
+
+
+class EveryStateDirectory(unittest.TestCase):
+    """Isaac and desk share one lock file name, but a launcher may sit in any of four state directories."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.home = self.root / "home"
+        self.variable_dirs = {name: self.root / name.lower() for name in guard.STATE_DIR_VARIABLES}
+        self.default_dirs = {name: self.home / ".local/state" / name for name in ("isaac", "desk")}
+        for directory in [*self.variable_dirs.values(), *self.default_dirs.values()]:
+            directory.mkdir(parents=True)
+        self.command = f"kill {os.getpid()}"
+
+    def environment(self, variables=True):
+        values = {name: str(directory) for name, directory in self.variable_dirs.items()} if variables else {}
+        return isolated(home=str(self.home), **values)
+
+    def lock(self, directory, pid):
+        (directory / guard.LOCK_NAME).write_text(f"{pid}\n")
+
+    def refused(self, variables=True):
+        with self.environment(variables):
+            return guard.reason(self.command)
+
+    def test_a_live_launcher_in_any_one_of_the_four_directories_is_refused(self):
+        places = {**{f"variable {name}": directory for name, directory in self.variable_dirs.items()},
+                  **{f"home {name}": directory for name, directory in self.default_dirs.items()}}
+        for label, directory in places.items():
+            with self.subTest(place=label):
+                self.lock(directory, os.getpid())
+                self.assertIn(f"pid {os.getpid()}", self.refused() or "")
+                (directory / guard.LOCK_NAME).unlink()
+
+    def test_one_live_launcher_is_enough_when_the_others_are_dead_or_absent(self):
+        for directory in (self.variable_dirs["ISAAC_STATE_DIR"], self.default_dirs["isaac"]):
+            self.lock(directory, dead_pid())
+        self.lock(self.default_dirs["desk"], os.getpid())
+        self.assertIsNotNone(self.refused())
+
+    def test_nothing_is_refused_when_every_lock_is_dead_unreadable_or_missing(self):
+        self.lock(self.variable_dirs["ISAAC_STATE_DIR"], dead_pid())
+        self.lock(self.variable_dirs["DESK_STATE_DIR"], "not a pid")
+        self.lock(self.default_dirs["isaac"], 0)
+        self.assertIsNone(self.refused())
+        self.assertIsNone(self.refused(variables=False))
+
+    def test_the_old_default_dir_is_found_through_a_link_to_the_new_one(self):
+        moved = self.default_dirs["isaac"]
+        self.default_dirs["desk"].rmdir()
+        self.default_dirs["desk"].symlink_to(moved)
+        self.lock(moved, os.getpid())
+        with self.environment(variables=False):
+            self.assertEqual(len(guard.state_dirs()), 1)
+            self.assertIsNotNone(guard.reason(self.command))
+
+    def test_the_variables_add_to_the_defaults_and_do_not_replace_them(self):
+        self.lock(self.default_dirs["desk"], os.getpid())
+        self.assertIsNotNone(self.refused())
+        with self.environment():
+            self.assertEqual(len(guard.state_dirs()), 4)
+
+    def test_a_lock_file_holding_a_huge_number_does_not_hide_a_live_launcher_elsewhere(self):
+        self.lock(self.variable_dirs["ISAAC_STATE_DIR"], 10**30)
+        self.lock(self.default_dirs["desk"], os.getpid())
+        self.assertIsNotNone(self.refused())
+
+    def test_a_missing_state_directory_does_not_break_the_guard(self):
+        with isolated(home=str(self.root / "no-home"), ISAAC_STATE_DIR=str(self.root / "gone")):
+            self.assertIsNone(guard.reason(self.command))
 
 
 if __name__ == "__main__":

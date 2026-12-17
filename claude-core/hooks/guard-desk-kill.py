@@ -20,32 +20,56 @@ LISTING_FLAGS = set("laqI")
 SHELLS = {"bash", "sh", "zsh", "fish"}
 
 
-def state_dir():
-    return Path(os.environ.get("DESK_STATE_DIR") or Path.home() / ".local/state/desk")
+# Isaac (formerly desk) keeps its lock under the old file name, so one lock name serves both.
+LOCK_NAME = "desk.lock"
+STATE_DIR_VARIABLES = ("ISAAC_STATE_DIR", "DESK_STATE_DIR")
+STATE_DIR_DEFAULTS = (".local/state/isaac", ".local/state/desk")
+
+
+def state_dirs():
+    """Every directory a launcher may hold its lock in: both variables, both default homes, each once by real path."""
+    candidates = [Path(value) for value in (os.environ.get(name) for name in STATE_DIR_VARIABLES) if value]
+    candidates += [Path.home() / relative for relative in STATE_DIR_DEFAULTS]
+    seen, found = set(), []
+    for candidate in candidates:
+        real = os.path.realpath(candidate)
+        if real not in seen:
+            seen.add(real)
+            found.append(candidate)
+    return found
 
 
 def alive(pid):
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, OverflowError):
         return False
     except PermissionError:
         return True
     return True
 
 
+def live_launchers():
+    pids = set()
+    for directory in state_dirs():
+        try:
+            launcher = int((directory / LOCK_NAME).read_text().strip())
+        except (OSError, ValueError):
+            continue
+        if launcher > 0 and alive(launcher):
+            pids.add(launcher)
+    return pids
+
+
 def desk_processes():
-    try:
-        launcher = int((state_dir() / "desk.lock").read_text().strip())
-    except (OSError, ValueError):
-        return {}
-    if launcher <= 0 or not alive(launcher):
+    launchers = live_launchers()
+    if not launchers:
         return {}
     rows = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,ppid=,command="], capture_output=True, text=True, timeout=5).stdout
     found = {}
     for row in rows.splitlines():
         fields = row.split(None, 2)
-        if len(fields) == 3 and (int(fields[0]) == launcher or int(fields[1]) == launcher):
+        if len(fields) == 3 and (int(fields[0]) in launchers or int(fields[1]) in launchers):
             found[int(fields[0])] = fields[2]
     return found
 
@@ -182,9 +206,9 @@ def reason(command, protected=None, match=pgrep):
         return None
     listed = "; ".join(f"pid {pid}: {protected[pid][:120]}" for pid in hit)
     return (
-        f"this command would also signal the running desk ({listed}). "
+        f"this command would also signal the running Isaac (desk) ({listed}). "
         "Signal only processes you started: keep the pid from `$!` when you start one and kill that pid, "
-        "or narrow the pattern so it cannot match desk. To stop desk itself, the user runs `desk stop`."
+        "or narrow the pattern so it cannot match Isaac. To stop Isaac itself, the user runs `isaac stop` (`desk stop` still works)."
     )
 
 
