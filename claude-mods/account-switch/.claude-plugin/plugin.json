@@ -1,0 +1,29 @@
+{
+  "name": "account-switch",
+  "version": "0.1.0",
+  "description": "Moves the current Claude Code session to another account (work Team seat, personal subscription) in place, and offers it when a usage window is nearly spent.",
+  "author": {
+    "name": "David David"
+  },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "fallback": {
+      "type": "string",
+      "title": "Account to switch to at the limit",
+      "description": "The account the band offers when the current one nears its usage limit.",
+      "default": "personal"
+    },
+    "offerAt": {
+      "type": "number",
+      "title": "Offer the switch at (% of a usage window)",
+      "description": "Show the switch band once the 5-hour or 7-day window reaches this percentage.",
+      "default": 95
+    },
+    "autoSwitch": {
+      "type": "boolean",
+      "title": "Switch automatically at the limit",
+      "description": "Move the session to the fallback account without asking once the window reaches 99%.",
+      "default": false
+    }
+  }
+}

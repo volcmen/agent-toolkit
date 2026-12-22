@@ -1,0 +1,23 @@
+{
+  "name": "usage-guard",
+  "version": "0.1.0",
+  "description": "Pauses every Claude Code session when the 5-hour usage window nears its limit, and resumes after the reset.",
+  "author": {
+    "name": "David David"
+  },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "threshold": {
+      "type": "number",
+      "title": "Pause at (% of the 5-hour window)",
+      "description": "Every session pauses once the 5-hour window reaches this percentage, e.g. 99 or 99.5.",
+      "default": 99
+    },
+    "autoContinue": {
+      "type": "boolean",
+      "title": "Auto-continue after reset",
+      "description": "Resume an interrupted task, and send prompts typed during the pause, once the window resets.",
+      "default": true
+    }
+  }
+}

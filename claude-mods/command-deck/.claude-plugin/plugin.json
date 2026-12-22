@@ -1,0 +1,6 @@
+{
+  "name": "command-deck",
+  "version": "0.1.0",
+  "description": "Your custom slash commands, skills and mods in one clickable pane: /mods",
+  "types": "./types/index.d.ts"
+}
