@@ -1,4 +1,6 @@
-import { resolve } from "node:path";
+import { mkdir, realpath } from "node:fs/promises";
+import { join, parse, resolve } from "node:path";
+import { configuredRoot } from "../browser/cdp";
 import {
   BrowserWorkerLauncher,
   setupBrowserSession,
@@ -183,6 +185,14 @@ const waitForShutdownSignal = (): Promise<void> => new Promise((settle) => {
   process.once("SIGTERM", done);
 });
 
+const localServeRoot = async (startupCwd: string): Promise<string> => {
+  const resolved = await realpath(startupCwd);
+  if (parse(resolved).root !== resolved) return startupCwd;
+  const fallback = join(configuredRoot(process.env), "default-project");
+  await mkdir(fallback, { recursive: true, mode: 0o700 });
+  return fallback;
+};
+
 export const main = async (
   argv: string[],
   deps: MainDependencies = {},
@@ -209,7 +219,7 @@ export const main = async (
       const serve = parseServeArguments(argv);
       const startupCwd = deps.cwd ?? process.cwd();
       if (serve.target === "local") {
-        const project = await resolveProject(startupCwd);
+        const project = await resolveProject(await localServeRoot(startupCwd));
         await serveLocalStdio(async () => {
           const store = await RequestStore.init(project);
           const context = new ContextService(project, store);

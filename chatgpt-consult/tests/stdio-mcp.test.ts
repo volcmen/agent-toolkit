@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/client";
@@ -44,6 +44,29 @@ describe("local stdio MCP", () => {
     expect(result.stdout.toString()).toBe("");
     expect(result.stderr.toString()).toContain("INVALID_INPUT");
     expect(result.stderr.toString()).not.toContain("\"jsonrpc\"");
+  });
+
+  test("completes the handshake from the filesystem root using the default project", async () => {
+    const configRoot = await mkdtemp(join(tmpdir(), "chatgpt-consult-stdio-root-"));
+    temporaryPaths.push(configRoot);
+    const environment = Object.fromEntries(Object.entries(process.env)
+      .filter((entry): entry is [string, string] => entry[1] !== undefined));
+    const transport = new StdioClientTransport({
+      command: "bun",
+      args: [absoluteBin, "serve", "local"],
+      cwd: "/",
+      env: { ...environment, CHATGPT_CONSULT_CONFIG_HOME: configRoot },
+      stderr: "pipe",
+    });
+    const client = new Client({ name: "stdio-root-test", version: "1.0.0" });
+    try {
+      await client.connect(transport);
+      const listed = await client.listTools();
+      expect(listed.tools.map((tool) => tool.name)).toContain("consult_start");
+      expect((await stat(join(configRoot, "default-project", ".chatgpt-consult"))).isDirectory()).toBe(true);
+    } finally {
+      await client.close();
+    }
   });
 
   test("serves the exact local surface from one temporary project with protocol-clean stderr", async () => {
