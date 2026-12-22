@@ -22,6 +22,22 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import manage  # noqa: E402
 
 
+def setUpModule() -> None:
+    sandbox = TemporaryDirectory()
+    unittest.addModuleCleanup(sandbox.cleanup)
+    home = Path(sandbox.name) / "unreachable-home"
+    guard = mock.patch.multiple(
+        manage,
+        HOME=home,
+        CLAUDE_HOME=home / ".claude",
+        BACKUP_ROOT=home / ".config" / "claude-core" / "backups",
+        CLAUDE_TARGET=home / ".claude" / "agents",
+        CLAUDE_SETTINGS=home / ".claude" / "settings.json",
+    )
+    guard.start()
+    unittest.addModuleCleanup(guard.stop)
+
+
 def build_fixture(tmp: Path) -> tuple[Path, Path]:
     workspace = tmp / "workspace"
     root = workspace / "repo"
@@ -71,6 +87,12 @@ def patched(root: Path, home: Path, backups: Path) -> ExitStack:
     return stack
 
 
+def record_plugin(home: Path, plugin_id: str, scope: str = "user") -> None:
+    record = home / "plugins" / "installed_plugins.json"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps({"version": 2, "plugins": {plugin_id: [{"scope": scope}]}}), encoding="utf-8")
+
+
 def quiet(handler, *args):
     with redirect_stdout(StringIO()) as output:
         code = handler(*args)
@@ -78,6 +100,12 @@ def quiet(handler, *args):
 
 
 class Package(unittest.TestCase):
+    def test_suite_never_points_manage_at_the_real_home(self) -> None:
+        real = Path.home()
+        for name in ("HOME", "CLAUDE_HOME", "BACKUP_ROOT", "CLAUDE_TARGET", "CLAUDE_SETTINGS"):
+            value = getattr(manage, name)
+            self.assertNotIn(real, (value, *value.parents), name)
+
     def test_package_validation_passes(self) -> None:
         self.assertEqual(manage.package_problems(), [])
 
@@ -421,17 +449,121 @@ class ExternalAndWorkspaceLinks(unittest.TestCase):
                 code, output = quiet(manage.cmd_install, None)
             self.assertEqual(code, 0, output)
             self.assertIn(f"pruned {stale}", output)
-            skill = home / "skills" / "obsidian-memory"
-            self.assertEqual(os.readlink(skill), str(plugin / "skills" / "obsidian-memory"))
+            skill = home / "skills" / "codex-pair"
+            self.assertEqual(
+                os.readlink(skill),
+                str(root.parent / "codex-pair" / "plugins" / "codex-pair" / "skills" / "codex-pair"),
+            )
             self.assertTrue((skill / "SKILL.md").is_file())
             self.assertEqual(
                 os.readlink(home / "rules" / "obsidian-vault.md"),
                 str(plugin / "rules" / "obsidian-vault.md"),
             )
-            self.assertEqual(
-                os.readlink(home / "scripts" / "obsidian_memory.py"),
-                str(plugin / "scripts" / "obsidian_memory.py"),
+            for rel in manage.RETIRED_LINKS:
+                self.assertFalse((home / rel).is_symlink(), rel)
+
+    def test_obsidian_memory_skills_and_script_are_no_longer_linked(self) -> None:
+        targets = {target for _, target in manage.managed_links()}
+        for rel in manage.RETIRED_LINKS:
+            self.assertNotIn(manage.CLAUDE_HOME / rel, targets, rel)
+        self.assertIn(manage.CLAUDE_HOME / "rules" / "obsidian-vault.md", targets)
+
+    def retired_fixture(self, tmp: Path):
+        root, home = build_fixture(tmp)
+        plugin = root.parent / "wiki" / "plugins" / "obsidian-memory"
+        (home / "skills").mkdir()
+        (home / "scripts").mkdir()
+        record_plugin(home, manage.RETIRED_PLUGIN_ID)
+        return root, home, plugin
+
+    def test_install_retires_links_into_the_checkout_and_reports_the_rest(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root, home, plugin = self.retired_fixture(Path(tmp))
+            (plugin / "skills" / "obsidian-memory").mkdir(parents=True)
+            (plugin / "scripts").mkdir()
+            (plugin / "scripts" / "obsidian_memory.py").write_text("live\n", encoding="utf-8")
+            (home / "skills" / "obsidian-memory").symlink_to(plugin / "skills" / "obsidian-memory")
+            (home / "scripts" / "obsidian_memory.py").symlink_to(
+                os.path.relpath(plugin / "scripts" / "obsidian_memory.py", home / "scripts")
             )
+            foreign = Path(tmp) / "elsewhere"
+            foreign.mkdir()
+            (home / "skills" / "global-memory").symlink_to(foreign)
+            with patched(root, home, Path(tmp) / "backups"):
+                code, output = quiet(manage.cmd_install, None)
+            self.assertEqual(code, 0, output)
+            self.assertFalse((home / "skills" / "obsidian-memory").is_symlink())
+            self.assertFalse((home / "scripts" / "obsidian_memory.py").is_symlink())
+            self.assertEqual(output.count("retired "), 2)
+            self.assertTrue((home / "skills" / "global-memory").is_symlink())
+            self.assertIn(f"left {home / 'skills' / 'global-memory'}: not a link into", output)
+            self.assertTrue((plugin / "skills" / "obsidian-memory").is_dir())
+
+    def test_install_keeps_the_links_until_the_plugin_is_installed(self) -> None:
+        records = {
+            "no record": None,
+            "another plugin": ("codex-pair@ai-workspace", "user"),
+            "project scope": (manage.RETIRED_PLUGIN_ID, "project"),
+        }
+        for label, record in records.items():
+            with self.subTest(label), TemporaryDirectory() as tmp:
+                root, home, plugin = self.retired_fixture(Path(tmp))
+                (home / "plugins" / "installed_plugins.json").unlink()
+                if record:
+                    record_plugin(home, *record)
+                (plugin / "skills" / "obsidian-memory").mkdir(parents=True)
+                link = home / "skills" / "obsidian-memory"
+                link.symlink_to(plugin / "skills" / "obsidian-memory")
+                with patched(root, home, Path(tmp) / "backups"):
+                    code, output = quiet(manage.cmd_install, None)
+                self.assertEqual(code, 0, output)
+                self.assertTrue(link.is_symlink())
+                self.assertNotIn("retired ", output)
+                self.assertNotIn("left ", output)
+                self.assertEqual(output.count("python3 scripts/plugins.py install --force"), 1)
+
+    def test_install_retires_the_links_once_the_plugin_is_installed(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root, home, plugin = self.retired_fixture(Path(tmp))
+            (plugin / "skills" / "obsidian-memory").mkdir(parents=True)
+            link = home / "skills" / "obsidian-memory"
+            link.symlink_to(plugin / "skills" / "obsidian-memory")
+            with patched(root, home, Path(tmp) / "backups"):
+                code, output = quiet(manage.cmd_install, None)
+            self.assertEqual(code, 0, output)
+            self.assertFalse(link.is_symlink())
+            self.assertNotIn("plugins.py install --force", output)
+
+    def test_unreadable_install_record_counts_as_not_installed(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root, home, _ = self.retired_fixture(Path(tmp))
+            (home / "plugins" / "installed_plugins.json").write_text("{", encoding="utf-8")
+            with patched(root, home, Path(tmp) / "backups"):
+                self.assertFalse(manage.retired_plugin_installed())
+
+    def test_install_leaves_a_regular_directory_at_a_retired_target(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root, home, _ = self.retired_fixture(Path(tmp))
+            local = home / "skills" / "obsidian-memory"
+            local.mkdir()
+            (local / "notes.md").write_text("mine\n", encoding="utf-8")
+            with patched(root, home, Path(tmp) / "backups"):
+                code, output = quiet(manage.cmd_install, None)
+            self.assertEqual(code, 0, output)
+            self.assertEqual((local / "notes.md").read_text(encoding="utf-8"), "mine\n")
+            self.assertIn(f"left {local}", output)
+
+    def test_retirement_is_idempotent(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root, home, plugin = self.retired_fixture(Path(tmp))
+            (plugin / "skills" / "global-memory").mkdir(parents=True)
+            (home / "skills" / "global-memory").symlink_to(plugin / "skills" / "global-memory")
+            with patched(root, home, Path(tmp) / "backups"):
+                _, first = quiet(manage.cmd_install, None)
+                _, second = quiet(manage.cmd_install, None)
+            self.assertEqual(first.count("retired "), 1)
+            self.assertNotIn("retired ", second)
+            self.assertNotIn("left ", second)
 
 
 class SettingsFragment(unittest.TestCase):
@@ -496,10 +628,9 @@ class SettingsFragment(unittest.TestCase):
             with patched(root, home, Path(tmp) / "backups"):
                 fragment = manage.settings_fragment()
             commands = self.hook_commands(fragment)
-            self.assertIn("rtk hook claude", commands)
+            self.assertNotIn("rtk hook claude", commands)
             self.assertIn(f"bash {home}/hooks/f17-ticket-keys.sh", commands)
-            self.assertIn(f"python3 {home}/scripts/obsidian_memory.py session-start", commands)
-            self.assertIn(f"python3 {home}/scripts/obsidian_memory.py stop", commands)
+            self.assertFalse([command for command in commands if "obsidian_memory" in command])
             self.assertEqual(fragment["statusLine"]["command"], f"{home}/statusline.py")
             self.assertFalse([command for command in commands if "~/" in command])
 
@@ -513,9 +644,8 @@ class SettingsFragment(unittest.TestCase):
                     edges,
                     {
                         "hooks/f17-ticket-keys.sh",
-                        "hooks/guard-desk-kill.py",
+                        "hooks/guard-isaac-kill.py",
                         "hooks/ticket-key-guard.sh",
-                        "scripts/obsidian_memory.py",
                         "statusline.py",
                     },
                 )

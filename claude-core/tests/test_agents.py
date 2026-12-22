@@ -32,6 +32,22 @@ import manage  # noqa: E402
 import render  # noqa: E402
 
 
+def setUpModule() -> None:
+    sandbox = TemporaryDirectory()
+    unittest.addModuleCleanup(sandbox.cleanup)
+    home = Path(sandbox.name) / "unreachable-home"
+    guard = mock.patch.multiple(
+        manage,
+        HOME=home,
+        CLAUDE_HOME=home / ".claude",
+        BACKUP_ROOT=home / ".config" / "claude-core" / "backups",
+        CLAUDE_TARGET=home / ".claude" / "agents",
+        CLAUDE_SETTINGS=home / ".claude" / "settings.json",
+    )
+    guard.start()
+    unittest.addModuleCleanup(guard.stop)
+
+
 class Rendering(unittest.TestCase):
     def test_live_provider_files_match_the_shared_sources(self) -> None:
         self.assertEqual(render.render(check=True), [])
@@ -124,7 +140,7 @@ class Rendering(unittest.TestCase):
     def test_renderer_emits_optional_scalars(self) -> None:
         text = (ROOT / "rendered" / "worker.md").read_text(encoding="utf-8")
         frontmatter = text.split("---")[1]
-        self.assertIn("\nmaxTurns: 100\n", frontmatter)
+        self.assertIn("\nmaxTurns: 200\n", frontmatter)
         self.assertIn("\ntools: Read, Grep, Glob, LSP, Edit, Write, Bash\n", frontmatter)
         for forbidden in ("memory:", "skills:", "color:", "superpowers"):
             self.assertNotIn(forbidden, text)
@@ -154,7 +170,7 @@ class Rendering(unittest.TestCase):
     def test_explore_overrides_the_builtin_with_a_pinned_model(self) -> None:
         text = (ROOT / "rendered" / "Explore.md").read_text(encoding="utf-8")
         self.assertIn("\nname: Explore\n", text)
-        self.assertIn("\nmodel: sonnet\n", text)
+        self.assertIn("\nmodel: haiku\n", text)
         self.assertIn("\neffort: medium\n", text)
         self.assertIn("tools: Read, Grep, Glob, LSP", text)
         self.assertIn("disallowedTools: Write, Edit, NotebookEdit", text)
@@ -169,7 +185,7 @@ class Rendering(unittest.TestCase):
         worker = next(agent for agent in catalog if agent["id"] == "worker")
         self.assertIn("prefer it over general-purpose", worker["description"])
         self.assertEqual(worker["claude"]["model"], "sonnet")
-        self.assertEqual(worker["claude"]["maxTurns"], 100)
+        self.assertEqual(worker["claude"]["maxTurns"], 200)
         self.assertEqual(
             worker["claude"]["tools"],
             ["Read", "Grep", "Glob", "LSP", "Edit", "Write", "Bash"],
@@ -181,6 +197,11 @@ class Rendering(unittest.TestCase):
         self.assertIn("DONE, PARTIAL, or BLOCKED", prompt)
         self.assertIn("exactly as\nobserved", prompt)
         self.assertIn("No commits, pushes", prompt)
+        rendered = (ROOT / "rendered" / "worker.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "After a compaction, finish the current step and return PARTIAL",
+            " ".join(rendered.split()),
+        )
 
     def test_specialists_declare_their_tool_posture_explicitly(self) -> None:
         catalog = json.loads((ROOT / "agents.json").read_text(encoding="utf-8"))["agents"]
@@ -195,9 +216,9 @@ class Rendering(unittest.TestCase):
             for tool in ("Agent", "WebFetch", "WebSearch", "Skill"):
                 self.assertNotIn(tool, agent["tools"])
 
-    def test_reviewer_is_a_bounded_read_only_opus_5_5_reviewer(self) -> None:
+    def test_reviewer_is_a_bounded_read_only_opus_5_6_reviewer(self) -> None:
         rendered = (ROOT / "rendered" / "reviewer.md").read_text(encoding="utf-8")
-        self.assertIn("\nmodel: claude-opus-5-5\n", rendered)
+        self.assertIn("\nmodel: claude-opus-5-6\n", rendered)
         self.assertIn("\neffort: high\n", rendered)
         self.assertIn("\nmaxTurns: 20\n", rendered)
         self.assertIn("\ntools: Bash, Read, Grep, Glob\n", rendered)
@@ -218,9 +239,9 @@ class ClaudeRoutingSurfaces(unittest.TestCase):
 
     def test_delegation_names_bare_standalone_agents(self) -> None:
         text = " ".join(ENGINEERING.read_text(encoding="utf-8").split())
-        self.assertIn("`Explore` on Sonnet", text)
+        self.assertIn("`Explore` on Haiku", text)
         self.assertIn("`worker` on Sonnet", text)
-        self.assertIn("`reviewer` on Opus 5.5", text)
+        self.assertIn("`reviewer` on Opus 5.6", text)
         self.assertIn("`general-purpose` only when a slice needs web, MCP, or skills", text)
         for retired in ("alan", "mr-review-fixer", "`gate`", "controller", "shared-agents:"):
             self.assertNotIn(retired, text.lower() if retired == "alan" else text)
@@ -240,9 +261,9 @@ class ClaudeRoutingSurfaces(unittest.TestCase):
     def test_delegation_pairs_each_model_with_its_role(self) -> None:
         text = self.surface(ENGINEERING)
         pairings = (
-            r"`sonnet` — default worker for analysis, exploration",
-            r"`haiku` — only mechanical, low-risk, non-code",
-            r"`opus` — architecture or public-interface trade-offs, security, concurrency",
+            r"`sonnet` — all the work: analysis, implementation",
+            r"`haiku` — reading: finding files, symbols, callers",
+            r"`opus` — the oracle: architecture or public-interface trade-offs",
             r"`fable` — never dispatch it as a worker",
         )
         for pattern in pairings:
@@ -285,9 +306,9 @@ class ClaudeRoutingSurfaces(unittest.TestCase):
     def test_catalog_pins_expected_claude_models(self) -> None:
         catalog = json.loads((ROOT / "agents.json").read_text(encoding="utf-8"))["agents"]
         expected = {
-            "repo-explorer": "sonnet",
+            "repo-explorer": "haiku",
             "worker": "sonnet",
-            "reviewer": "claude-opus-5-5",
+            "reviewer": "claude-opus-5-6",
         }
         self.assertEqual({agent["id"]: agent["claude"]["model"] for agent in catalog}, expected)
 
@@ -329,6 +350,8 @@ class StandaloneCopies(unittest.TestCase):
                     CLAUDE_SOURCE=source,
                     CLAUDE_TARGET=target,
                     BACKUP_ROOT=root / "backups",
+                    HOME=root,
+                    CLAUDE_HOME=root / ".claude",
                     CLAUDE_SETTINGS=root / "settings.json",
                 ),
                 mock.patch.object(manage, "run"),
@@ -394,7 +417,7 @@ class Package(unittest.TestCase):
         contract = ROOT.parent / "skills/engineering/references/writing.md"
         self.assertIn("~/.claude/skills/engineering/references/writing.md", CORE.read_text())
         self.assertIn("Drafting never authorizes sending or publishing.", contract.read_text())
-        self.assertLessEqual(contract.stat().st_size, 4500)
+        self.assertLessEqual(contract.stat().st_size, 7000)
 
     def test_risk_reviewer_reference_resolves_without_preloading_a_fork(self) -> None:
         skill = ROOT.parent / "skills/mr-preflight/SKILL.md"
@@ -424,7 +447,7 @@ class Package(unittest.TestCase):
     def test_claude_routing_has_one_canonical_surface(self) -> None:
         for retired in ("policy", "codex", "docs/superpowers", "prompts/controller.md"):
             self.assertFalse((ROOT / retired).exists(), retired)
-        self.assertIn("`Explore` on Sonnet", ENGINEERING.read_text(encoding="utf-8"))
+        self.assertIn("`Explore` on Haiku", ENGINEERING.read_text(encoding="utf-8"))
 
     def test_routing_evals_cover_each_route(self) -> None:
         payload = json.loads((ROOT / "evals" / "routing.json").read_text(encoding="utf-8"))

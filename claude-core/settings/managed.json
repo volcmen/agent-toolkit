@@ -12,12 +12,7 @@
           },
           {
             "type": "command",
-            "command": "rtk hook claude",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "python3 ~/.claude/hooks/guard-desk-kill.py",
+            "command": "python3 ~/.claude/hooks/guard-isaac-kill.py",
             "timeout": 10
           }
         ]
@@ -35,38 +30,13 @@
           }
         ]
       }
-    ],
-    "SessionStart": [
-      {
-        "matcher": "startup|resume|clear|compact",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ~/.claude/scripts/obsidian_memory.py session-start",
-            "timeout": 10,
-            "statusMessage": "Loading Obsidian memory"
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ~/.claude/scripts/obsidian_memory.py stop",
-            "timeout": 30,
-            "statusMessage": "Saving Obsidian memory"
-          }
-        ]
-      }
     ]
   },
   "statusLine": {
     "type": "command",
     "command": "~/.claude/statusline.py",
     "padding": 0,
-    "refreshInterval": 5,
+    "refreshInterval": 30,
     "hideVimModeIndicator": true
   },
   "attribution": {

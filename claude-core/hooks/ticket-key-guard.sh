@@ -42,5 +42,7 @@ if printf '%s' "$cmd" | grep -Eq 'glab[[:space:]]+mr[[:space:]]+create'; then
   if [ -n "$src" ] && ! printf '%s' "$src" | grep -Eq "$exempt_re" && ! printf '%s' "$src" | grep -Eq "$key_re"; then
     block "Source branch '$src' carries no Jira key. Rename it first (git branch -m <type>/<PROJECT>-<number>-<slug>), push the new name, then open the MR."
   fi
+  create_args=$(printf '%s' "$cmd" | tr '\n' ' ' | grep -oE 'glab[[:space:]]+mr[[:space:]]+create.*')
+  printf '%s' "$create_args" | grep -Eq -- "[[:space:]](--assignee[[:space:]=]+|-a[[:space:]=]*)[\"']?[^[:space:]\"'-]" || block "glab mr create needs an assignee. Add --assignee @me, the signed-in GitLab user, unless the user named someone else."
 fi
 exit 0

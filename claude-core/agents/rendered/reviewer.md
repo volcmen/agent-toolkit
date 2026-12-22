@@ -1,10 +1,10 @@
 ---
 name: reviewer
 description: >
-  Independent read-only review on Opus 5.5 of one completed change: a base/head diff, an
+  Independent read-only review on Opus 5.6 of one completed change: a base/head diff, an
   MR head, or review comments to confirm or refute. Returns evidenced findings and
   coverage gaps; never edits or publishes.
-model: claude-opus-5-5
+model: claude-opus-5-6
 effort: high
 maxTurns: 20
 tools: Bash, Read, Grep, Glob

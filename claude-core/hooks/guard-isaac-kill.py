@@ -20,23 +20,14 @@ LISTING_FLAGS = set("laqI")
 SHELLS = {"bash", "sh", "zsh", "fish"}
 
 
-# Isaac (formerly desk) keeps its lock under the old file name, so one lock name serves both.
-LOCK_NAME = "desk.lock"
-STATE_DIR_VARIABLES = ("ISAAC_STATE_DIR", "DESK_STATE_DIR")
-STATE_DIR_DEFAULTS = (".local/state/isaac", ".local/state/desk")
+LOCK_NAME = "isaac.lock"
 
 
 def state_dirs():
-    """Every directory a launcher may hold its lock in: both variables, both default homes, each once by real path."""
-    candidates = [Path(value) for value in (os.environ.get(name) for name in STATE_DIR_VARIABLES) if value]
-    candidates += [Path.home() / relative for relative in STATE_DIR_DEFAULTS]
-    seen, found = set(), []
-    for candidate in candidates:
-        real = os.path.realpath(candidate)
-        if real not in seen:
-            seen.add(real)
-            found.append(candidate)
-    return found
+    """The default state directory and the one ISAAC_STATE_DIR names, each once by real path."""
+    override = os.environ.get("ISAAC_STATE_DIR")
+    candidates = [Path.home() / ".local/state/isaac", *([Path(override)] if override else [])]
+    return list({os.path.realpath(path): path for path in candidates}.values())
 
 
 def alive(pid):
@@ -61,7 +52,7 @@ def live_launchers():
     return pids
 
 
-def desk_processes():
+def isaac_processes():
     launchers = live_launchers()
     if not launchers:
         return {}
@@ -198,7 +189,7 @@ def targets(command, match):
 def reason(command, protected=None, match=pgrep):
     if not KILL_WORDS.search(command):
         return None
-    protected = desk_processes() if protected is None else protected
+    protected = isaac_processes() if protected is None else protected
     if not protected:
         return None
     hit = sorted(set(protected) & targets(command, match))
@@ -206,9 +197,9 @@ def reason(command, protected=None, match=pgrep):
         return None
     listed = "; ".join(f"pid {pid}: {protected[pid][:120]}" for pid in hit)
     return (
-        f"this command would also signal the running Isaac (desk) ({listed}). "
+        f"this command would also signal the running Isaac ({listed}). "
         "Signal only processes you started: keep the pid from `$!` when you start one and kill that pid, "
-        "or narrow the pattern so it cannot match Isaac. To stop Isaac itself, the user runs `isaac stop` (`desk stop` still works)."
+        "or narrow the pattern so it cannot match Isaac. To stop Isaac itself, the user runs `isaac stop`."
     )
 
 
@@ -222,7 +213,7 @@ def main(stdin=None):
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": "guard-desk-kill: " + why,
+            "permissionDecisionReason": "guard-isaac-kill: " + why,
         }}))
     return 0
 

@@ -51,7 +51,7 @@ and the caller can resume the subagent.
 The Agent tool's per-call `model` accepts only the `sonnet`, `opus`, `haiku`,
 and `fable` aliases. Observed on 2026-09-23, a subagent given `opus` ran on
 `claude-opus-5` while the main thread's `opus[1m]` ran on `claude-opus-5-5`;
-frontmatter accepts full model IDs, so `reviewer` pins `claude-opus-5-5`.
+frontmatter accepts full model IDs, so `reviewer` pins `claude-opus-5-6`.
 
 Claude Code watches existing `~/.claude/agents/` and `.claude/agents/`
 directories and uses added or edited definitions within seconds. Restart only

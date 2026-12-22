@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""NoTraffic Claude Code status line — simplified 2-line (balanced).
+"""Claude Code status line.
 
-line 1: [Model] · 📁 dir · 🌿 branch +staged ~modified · ⇄ PR#n(state, clickable)
-line 2: ████░░░░░░ 42% · 💰 $0.12 · ⏱ 3m
+Reads session JSON on stdin and prints three rows:
+  1. identity   [Model] ⚡effort  🧠  📁 dir  🌿 branch +staged ~modified ?untracked ↑↓  🌲 worktree  🔗 PR
+  2. context    ████████░░░░░░  29% (290k/1.0M)  💰 $9.43  🕐 1h 44m  🔄 cache
+  3. limits     5h ▰▰▰▱▱ 63% ↻2h13m  7d ▰▰▱▱▱ 41% ↻3d11h  ✏️ +156 −23  "session"  v2.x
 
-Pure Python 3 stdlib — no jq, no pip. Reads session JSON on stdin, prints stdout.
-Git calls cached per session_id (5s) so it stays fast.
-Test: echo '{"model":{"display_name":"Opus"},"workspace":{"current_dir":"'"$PWD"'"},"context_window":{"used_percentage":42},"cost":{"total_cost_usd":0.12,"total_duration_ms":200000},"session_id":"t"}' | python3 statusline.py
+Fields: https://code.claude.com/docs/en/statusline#available-data
+Standard library only, so it starts fast on every refresh.
 """
+
 from __future__ import annotations
 
 import json
@@ -17,199 +19,304 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
-RESET, BOLD, DIM = "\033[0m", "\033[1m", "\033[2m"
-CYAN, GREEN, YELLOW, RED, MAGENTA, GREY = (
-    "\033[36m", "\033[32m", "\033[33m", "\033[31m", "\033[35m", "\033[90m",
-)
+# ── Palette (truecolor, soft "mocha" tones) ─────────────────────────────────
+def rgb(h: str) -> str:
+    return f"\x1b[38;2;{int(h[1:3], 16)};{int(h[3:5], 16)};{int(h[5:7], 16)}m"
 
 
-def colorize(text: str, *codes: str) -> str:
-    return "".join(codes) + text + RESET
+RESET, BOLD, DIM = "\x1b[0m", "\x1b[1m", "\x1b[2m"
+C = {
+    "model": rgb("#89dceb"),  # sky
+    "effort": rgb("#f9e2af"),  # yellow
+    "dir": rgb("#cdd6f4"),  # text
+    "branch": rgb("#cba6f7"),  # mauve
+    "green": rgb("#a6e3a1"),
+    "yellow": rgb("#f9e2af"),
+    "peach": rgb("#fab387"),
+    "red": rgb("#f38ba8"),
+    "blue": rgb("#89b4fa"),
+    "teal": rgb("#94e2d5"),
+    "gold": rgb("#e5c07b"),
+    "muted": rgb("#7f849c"),  # overlay1
+    "faint": rgb("#45475a"),  # surface1
+}
+EFFORT_COLOR = {"low": "muted", "medium": "teal", "high": "effort", "xhigh": "peach", "max": "red"}
+GAP = "  "
+
+
+def paint(text: str, color: str, *, bold: bool = False) -> str:
+    return f"{BOLD if bold else ''}{C[color]}{text}{RESET}"
+
+
+def level(pct: float) -> str:
+    return "red" if pct >= 80 else "peach" if pct >= 65 else "yellow" if pct >= 50 else "green"
+
+
+# ── Formatting helpers ──────────────────────────────────────────────────────
+def human(n: float) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1000:
+        return f"{n / 1000:.0f}k"
+    return str(int(n))
+
+
+def duration(seconds: float) -> str:
+    s = max(int(seconds), 0)
+    d, s = divmod(s, 86400)
+    h, s = divmod(s, 3600)
+    m, s = divmod(s, 60)
+    if d:
+        return f"{d}d {h}h"
+    if h:
+        return f"{h}h {m:02d}m"
+    if m:
+        return f"{m}m {s:02d}s"
+    return f"{s}s"
+
+
+def until(epoch: float | None) -> str:
+    return duration(epoch - time.time()) if epoch else ""
+
+
+def bar(pct: float, width: int, full: str = "█", empty: str = "░") -> str:
+    """Bar with an eighth-block leading edge for smooth progress."""
+    pct = max(0.0, min(pct, 100.0))
+    color = C[level(pct)]
+    if full == "█":
+        cells = pct / 100 * width
+        whole = int(cells)
+        frac = int((cells - whole) * 8)
+        edge = " ▏▎▍▌▋▊▉"[frac] if whole < width and frac else ""
+        filled = "█" * whole + edge.strip()
+    else:
+        filled = full * round(pct / 100 * width)
+    rest = width - len(filled)
+    return f"{color}{filled}{C['faint']}{empty * rest}{RESET}"
 
 
 def link(url: str, text: str) -> str:
-    """OSC 8 clickable hyperlink (plain text in terminals that don't support it)."""
-    return f"\033]8;;{url}\a{text}\033]8;;\a"
+    return f"\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\"
 
 
-def get(d, *keys, default=None):
-    cur = d
-    for k in keys:
-        if not isinstance(cur, dict):
-            return default
-        cur = cur.get(k)
-    return cur if cur is not None else default
+ANSI = re.compile(r"\x1b\[[0-9;]*m|\x1b\]8;;.*?\x1b\\")
 
 
+def width(text: str) -> int:
+    plain = ANSI.sub("", text)
+    w = 0
+    for ch in plain:
+        if unicodedata.combining(ch) or ch == "️":
+            continue
+        w += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+    return w
+
+
+def fit(segments: list[tuple[int, str]], max_width: int) -> str:
+    """Join segments; drop the lowest-priority ones (highest number) until it fits."""
+    segs = [s for s in segments if s[1]]
+    while segs:
+        line = GAP.join(text for _, text in segs)
+        if width(line) <= max_width or len(segs) == 1:
+            return line
+        drop = max(range(len(segs)), key=lambda i: (segs[i][0], i))
+        segs.pop(drop)
+    return ""
+
+
+# ── Git (cached per session; `git status` can be slow in big repos) ─────────
 def git_info(cwd: str, session_id: str) -> dict:
-    # session_id comes from stdin JSON — strip anything path-like before using it
-    # in a predictable /tmp filename (avoids symlink games).
-    safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", session_id)[:64]
-    cache = os.path.join(tempfile.gettempdir(), f"ntc-statusline-{safe_id}")
+    cache = os.path.join(tempfile.gettempdir(), f"claude-statusline-git-{session_id or 'none'}.json")
     try:
-        if time.time() - os.path.getmtime(cache) < 20:
-            return json.loads(open(cache).read())
+        if time.time() - os.path.getmtime(cache) < 5:
+            with open(cache) as f:
+                return json.load(f)
     except (OSError, ValueError):
         pass
 
     info: dict = {}
-
-    def git(*args: str) -> str:
-        try:
-            return subprocess.check_output(
-                ["git", *args], cwd=cwd, stderr=subprocess.DEVNULL, text=True, timeout=2
-            ).strip()
-        except (subprocess.SubprocessError, OSError):
-            return ""
-
-    if git("rev-parse", "--git-dir"):
-        info["branch"] = git("branch", "--show-current") or git("rev-parse", "--short", "HEAD")
-        info["staged"] = len([x for x in git("diff", "--cached", "--numstat").splitlines() if x])
-        info["modified"] = len([x for x in git("diff", "--numstat").splitlines() if x])
     try:
-        with open(cache, "w") as fh:
-            json.dump(info, fh)
+        out = subprocess.run(
+            ["git", "--no-optional-locks", "-C", cwd, "status", "--porcelain=v2", "--branch"],
+            capture_output=True, text=True, timeout=2,
+        )
+        if out.returncode == 0:
+            staged = modified = untracked = conflicts = 0
+            ahead = behind = 0
+            branch = oid = ""
+            for ln in out.stdout.splitlines():
+                if ln.startswith("# branch.head "):
+                    branch = ln.split(" ", 2)[2]
+                elif ln.startswith("# branch.oid "):
+                    oid = ln.split(" ", 2)[2][:7]
+                elif ln.startswith("# branch.ab "):
+                    a, b = ln.split()[2:4]
+                    ahead, behind = int(a), -int(b)
+                elif ln[:2] in ("1 ", "2 "):
+                    xy = ln[2:4]
+                    staged += xy[0] != "."
+                    modified += xy[1] != "."
+                elif ln.startswith("u "):
+                    conflicts += 1
+                elif ln.startswith("? "):
+                    untracked += 1
+            info = {
+                "branch": branch if branch != "(detached)" else f"@{oid}",
+                "staged": staged, "modified": modified, "untracked": untracked,
+                "conflicts": conflicts, "ahead": ahead, "behind": behind,
+            }
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    try:
+        with open(cache, "w") as f:
+            json.dump(info, f)
     except OSError:
         pass
     return info
 
 
-def bar(pct: int, width: int = 12) -> str:
-    """Gradient context bar: filled cells shade green→yellow→red by position, so
-    the color shows how deep into the window you are. Empty cells are grey."""
-    filled = max(0, min(width, round(pct * width / 100)))
-    out, prev = [], None
-    for i in range(width):
-        if i < filled:
-            frac = i / max(1, width - 1)
-            color = GREEN if frac < 0.55 else YELLOW if frac < 0.8 else RED
-            char = "█"
+# ── Rows ────────────────────────────────────────────────────────────────────
+def row_identity(d: dict, git: dict) -> list[tuple[int, str]]:
+    segs: list[tuple[int, str]] = []
+    model = (d.get("model") or {}).get("display_name") or "Claude"
+    segs.append((0, paint(f"[{model}]", "model", bold=True)))
+
+    effort = (d.get("effort") or {}).get("level")
+    mode = ""
+    if effort:
+        mode = paint(f"⚡{effort}", EFFORT_COLOR.get(effort, "effort"))
+    if (d.get("thinking") or {}).get("enabled"):
+        mode += (" " if mode else "") + paint("🧠", "muted")
+    if d.get("fast_mode"):
+        mode += (" " if mode else "") + paint("🚀fast", "peach", bold=True)
+    segs.append((1, mode))
+
+    if agent := (d.get("agent") or {}).get("name"):
+        segs.append((3, paint(f"🤖 {agent}", "teal")))
+
+    ws = d.get("workspace") or {}
+    cwd = ws.get("current_dir") or d.get("cwd") or ""
+    project = ws.get("project_dir") or ""
+    where = paint(f"📁 {os.path.basename(cwd) or cwd}", "dir")
+    if project and cwd != project and not cwd.startswith(project + os.sep):
+        where += paint(f" ← {os.path.basename(project)}", "muted")
+    elif project and cwd.startswith(project + os.sep):
+        where = paint(f"📁 {os.path.basename(project)}", "dir") + paint(f"/{os.path.relpath(cwd, project)}", "muted")
+    if extra := len(ws.get("added_dirs") or []):
+        where += paint(f" +{extra}", "muted")
+    segs.append((0, where))
+
+    if git.get("branch"):
+        g = paint(f"🌿 {git['branch']}", "branch", bold=True)
+        marks = [
+            ("staged", "+", "green"), ("modified", "~", "yellow"), ("untracked", "?", "muted"),
+            ("conflicts", "!", "red"), ("ahead", "↑", "teal"), ("behind", "↓", "red"),
+        ]
+        bits = [paint(f"{sym}{git[k]}", col) for k, sym, col in marks if git.get(k)]
+        if bits:
+            g += " " + " ".join(bits)
+        segs.append((0, g))
+
+    wt = (d.get("worktree") or {}).get("name") or ws.get("git_worktree")
+    if wt:
+        segs.append((2, paint(f"🌲 {wt}", "teal")))
+
+    if pr := d.get("pr"):
+        state = pr.get("review_state") or ""
+        col = {"approved": "green", "changes_requested": "red", "draft": "muted"}.get(state, "yellow")
+        icon = {"approved": "✔", "changes_requested": "✘", "draft": "✎"}.get(state, "●")
+        label = f"🔗 #{pr.get('number')} {icon}"
+        segs.append((2, paint(link(pr["url"], label) if pr.get("url") else label, col)))
+
+    if (repo := ws.get("repo")) and repo.get("name"):
+        segs.append((5, paint(f"{repo.get('owner')}/{repo['name']}", "faint")))
+
+    style = (d.get("output_style") or {}).get("name")
+    if style and style != "default":
+        segs.append((4, paint(f"🎨 {style}", "muted")))
+    if vim := (d.get("vim") or {}).get("mode"):
+        segs.append((1, paint(f" {vim} ", "blue", bold=True)))
+    return segs
+
+
+def row_context(d: dict, max_width: int) -> list[tuple[int, str]]:
+    segs: list[tuple[int, str]] = []
+    cw = d.get("context_window") or {}
+    pct = float(cw.get("used_percentage") or 0)
+    used, size = cw.get("total_input_tokens") or 0, cw.get("context_window_size") or 0
+    bar_w = 24 if max_width >= 100 else 14 if max_width >= 70 else 8
+    ctx = f"{bar(pct, bar_w)}  {paint(f'{pct:.0f}%', level(pct), bold=True)}"
+    if size:
+        ctx += paint(f" ({human(used)}/{human(size)})", "muted")
+    if d.get("exceeds_200k_tokens") and size <= 200_000:
+        ctx += paint(" ⚠", "red")
+    segs.append((0, ctx))
+
+    cost = d.get("cost") or {}
+    segs.append((1, paint(f"💰 ${cost.get('total_cost_usd') or 0:.2f}", "gold")))
+    total_ms, api_ms = cost.get("total_duration_ms") or 0, cost.get("total_api_duration_ms") or 0
+    clock = paint(f"🕐 {duration(total_ms / 1000)}", "dir")
+    if api_ms:
+        clock += paint(f" ({duration(api_ms / 1000)} api)", "faint")
+    segs.append((1, clock))
+
+    if pc := d.get("prompt_cache"):
+        hit = pc.get("hit_ratio")
+        txt = f"🔄 {hit * 100:.0f}%" if hit is not None else "🔄"
+        if pc.get("warm") and pc.get("expires_at"):
+            segs.append((2, paint(txt, "teal") + paint(f" {until(pc['expires_at'])}", "muted")))
         else:
-            color, char = GREY, "░"
-        if color != prev:              # emit a color code only when the run changes
-            out.append(color)
-            prev = color
-        out.append(char)
-    out.append(RESET)
-    return "".join(out)
+            segs.append((2, paint(txt + " cold", "muted")))
+    return segs
 
 
-def fmt_duration(ms: int) -> str:
-    s = ms // 1000
-    h, m = s // 3600, (s % 3600) // 60
-    if h:
-        return f"{h}h {m}m"
-    if m:
-        return f"{m}m"
-    return f"{s}s"
+def row_limits(d: dict) -> list[tuple[int, str]]:
+    segs: list[tuple[int, str]] = []
+    rl = d.get("rate_limits") or {}
+    for key, label, prio in (("five_hour", "5h", 0), ("seven_day", "7d", 0)):
+        w = rl.get(key) or {}
+        if (p := w.get("used_percentage")) is None:
+            continue
+        s = f"{paint(label, 'muted')} {bar(p, 10, '▰', '▱')} {paint(f'{p:.0f}%', level(p), bold=True)}"
+        if reset := until(w.get("resets_at")):
+            s += paint(f" ↻ {reset}", "faint")
+        segs.append((prio, s))
+    if (sp := rl.get("spend_limit")) and sp.get("used_percentage") is not None:
+        p = sp["used_percentage"]
+        amount = f"${sp['used_usd']:.2f}/${sp['limit_usd']:.0f}" if sp.get("used_usd") is not None else f"{p:.0f}%"
+        s = f"{paint('spend', 'muted')} {bar(p, 10, '▰', '▱')} {paint(amount, level(p), bold=True)}"
+        if reset := until(sp.get("resets_at")):
+            s += paint(f" ↻ {reset}", "faint")
+        segs.append((0, s))
 
-
-def human_tokens(n: int) -> str:
-    if n >= 1_000_000:
-        return f"{n / 1_000_000:.1f}M"
-    if n >= 1_000:
-        return f"{n // 1000}k"
-    return str(n)
-
-
-def fmt_reset(epoch: float) -> str:
-    """Time remaining until a rate-limit window resets."""
-    delta = int(epoch - time.time())
-    if delta <= 0:
-        return "now"
-    h, m = delta // 3600, (delta % 3600) // 60
-    return f"{h}h {m}m" if h else f"{m}m"
+    cost = d.get("cost") or {}
+    added, removed = cost.get("total_lines_added") or 0, cost.get("total_lines_removed") or 0
+    if added or removed:
+        segs.append((1, paint("✏️ ", "muted") + paint(f"+{added}", "green") + " " + paint(f"−{removed}", "red")))
+    if name := d.get("session_name"):
+        segs.append((2, paint(f"💬 {name}", "muted")))
+    if ver := d.get("version"):
+        segs.append((3, paint(f"v{ver}", "faint")))
+    return segs
 
 
 def main() -> None:
     try:
-        data = json.load(sys.stdin)
-    except (ValueError, OSError):
-        print("[statusline] no input")
+        d = json.load(sys.stdin)
+    except ValueError:
+        print(paint("[statusline] no data", "muted"))
         return
 
-    cwd = get(data, "workspace", "current_dir", default=get(data, "cwd", default=os.getcwd()))
-    session_id = get(data, "session_id", default="default")
+    max_width = max(int(os.environ.get("COLUMNS") or 120) - 4, 20)
+    ws = d.get("workspace") or {}
+    git = git_info(ws.get("current_dir") or d.get("cwd") or os.getcwd(), d.get("session_id") or "")
 
-    # ── line 1: identity ─────────────────────────────────────────────────────
-    seg1 = [colorize(f"[{get(data, 'model', 'display_name', default='?')}]", CYAN, BOLD)]
-    effort = get(data, "effort", "level")
-    if effort:
-        seg1.append(colorize(f"⚡{effort}", DIM))
-    seg1.append(f"📁 {os.path.basename(cwd.rstrip('/')) or cwd}")
-
-    g = git_info(cwd, session_id)
-    if g.get("branch"):
-        parts = [colorize(f"🌿 {g['branch']}", MAGENTA)]
-        if g.get("staged"):
-            parts.append(colorize(f"+{g['staged']}", GREEN))
-        if g.get("modified"):
-            parts.append(colorize(f"~{g['modified']}", YELLOW))
-        seg1.append(" ".join(parts))
-
-    pr_num = get(data, "pr", "number")
-    if pr_num:
-        state = get(data, "pr", "review_state")
-        color = {"approved": GREEN, "changes_requested": RED, "pending": YELLOW, "draft": GREY}.get(state, DIM)
-        pr_url = get(data, "pr", "url")
-        txt = f"⇄ PR#{pr_num}" + (f"({state})" if state else "")
-        seg1.append(colorize(link(pr_url, txt) if pr_url else txt, color))
-
-    # ── line 2: metrics ──────────────────────────────────────────────────────
-    pct = int(get(data, "context_window", "used_percentage", default=0) or 0)
-    tin = int(get(data, "context_window", "total_input_tokens", default=0) or 0)
-    size = int(get(data, "context_window", "context_window_size", default=200000) or 200000)
-    ctx = f"{bar(pct)} {pct}%"
-    if tin:                                         # current session token usage
-        ctx += colorize(f" ({human_tokens(tin)}/{human_tokens(size)})", DIM)
-    seg2 = [ctx]
-
-    cost = float(get(data, "cost", "total_cost_usd", default=0) or 0)
-    seg2.append(colorize(f"💰 ${cost:.2f}", YELLOW))
-    seg2.append(f"⏱ {fmt_duration(int(get(data, 'cost', 'total_duration_ms', default=0) or 0))}")
-
-    # next rate-limit reset — nearest available window (5h preferred, else 7d)
-    for key in ("five_hour", "seven_day"):
-        reset = get(data, "rate_limits", key, "resets_at")
-        if reset:
-            seg2.append(colorize(f"🔄 {fmt_reset(reset)}", DIM))
-            break
-
-    sep = "  "
-    print(sep.join(seg1))
-    print(sep.join(seg2))
-    publish_session_bg(data, pct, tin, size, cost, g.get("branch"))
-
-
-def publish_session_bg(data, pct, tin, size, cost, branch) -> None:
-    """Feed context usage to session-bg (sbg) when this session runs inside it."""
-    state_dir = os.environ.get("SBG_STATE")
-    if not state_dir:
-        return
-    try:
-        import time
-        payload = {
-            "v": 1,
-            "ts": time.time(),
-            "context_pct": pct,
-            "tokens": tin,
-            "context_size": size,
-            "cost_usd": cost,
-            "duration_ms": int(get(data, "cost", "total_duration_ms", default=0) or 0),
-            "lines_added": int(get(data, "cost", "total_lines_added", default=0) or 0),
-            "lines_removed": int(get(data, "cost", "total_lines_removed", default=0) or 0),
-            "model": get(data, "model", "display_name"),
-            "effort": get(data, "effort", "level"),
-            "branch": branch,
-        }
-        target = os.path.join(state_dir, "status.json")
-        tmp = f"{target}.{os.getpid()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle)
-        os.replace(tmp, target)
-    except Exception:
-        pass
+    for segs in (row_identity(d, git), row_context(d, max_width), row_limits(d)):
+        if line := fit(segs, max_width):
+            print(line)
 
 
 if __name__ == "__main__":

@@ -36,12 +36,49 @@ class TicketKeyGuard(unittest.TestCase):
         self.assertTrue(denied(run(f"git -C {REPO} checkout -b ntst_joel_test")))
 
     def test_mr_create_needs_a_keyed_title_and_branch(self) -> None:
-        base = f"cd {REPO} && glab mr create --source-branch fix/PROJ-42-x"
+        base = f"cd {REPO} && glab mr create --assignee @me --source-branch fix/PROJ-42-x"
         self.assertTrue(denied(run(base)))
         self.assertTrue(denied(run(base + " --title 'Keep the token small'")))
         self.assertIsNone(run(base + " --title '[FIX] PROJ-42: Keep the token small'"))
-        unkeyed = f"cd {REPO} && glab mr create --source-branch fix/token --title '[FIX] PROJ-42: x'"
+        unkeyed = f"cd {REPO} && glab mr create --assignee @me --source-branch fix/token --title '[FIX] PROJ-42: x'"
         self.assertTrue(denied(run(unkeyed)))
+
+    def test_mr_create_without_an_assignee_is_denied(self) -> None:
+        create = f"cd {REPO} && glab mr create --source-branch fix/PROJ-42-x --title '[FIX] PROJ-42: x'"
+        for command in (
+            create,
+            f"{create} --yes",
+            f"{create} --assignee ''",
+            f"{create} --assignee --yes",
+            f"{create} --allow-collaboration",
+            f"git commit -a -m x && {create}",
+        ):
+            with self.subTest(command=command):
+                result = run(command)
+                self.assertTrue(denied(result))
+                self.assertIn("--assignee @me", result["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_mr_create_with_an_assignee_passes_in_every_flag_form(self) -> None:
+        create = f"cd {REPO} && glab mr create --source-branch fix/PROJ-42-x --title '[FIX] PROJ-42: x'"
+        body = "--description \"$(cat <<'EOF'\nIt doesn't \"break\"\nEOF\n)\""
+        for flag in (
+            "--assignee @me",
+            "--assignee=@me",
+            "--assignee '@me'",
+            '--assignee "@me"',
+            "-a @me",
+            "-a=@me",
+            "-a@me",
+            "--assignee named.person",
+        ):
+            for command in (
+                f"{create} {flag}",
+                f"{create} {flag} {body} --yes",
+                f"{create} {body} \\\n  {flag}",
+                f"{create} {flag} --description 'Fix glab mr create'",
+            ):
+                with self.subTest(command=command):
+                    self.assertIsNone(run(command))
 
     def test_commands_outside_notraffic_are_ignored(self) -> None:
         self.assertIsNone(run("git checkout -b scratch", cwd="/tmp"))

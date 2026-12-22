@@ -4,7 +4,7 @@ description: >
   Read-only repository explorer for one bounded question: file and symbol discovery,
   behavior and dependency tracing, architecture, tests, or implementation context.
   Supports quick, medium, and very thorough depth. Never edits.
-model: sonnet
+model: haiku
 effort: medium
 tools: Read, Grep, Glob, LSP
 disallowedTools: Write, Edit, NotebookEdit

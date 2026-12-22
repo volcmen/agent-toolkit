@@ -11,13 +11,12 @@ validation, rendering, installation, verification, and removal under `~/.claude`
 | --- | --- | --- |
 | `CLAUDE.md` | same name | file symlink |
 | `rules/{waiting,code-style}.md` | `rules/<name>` | file symlink |
-| `hooks/f17-{ticket-keys,comment-count}.sh`, `hooks/guard-red-write.py`, `hooks/guard-desk-kill.py` | `hooks/<name>` | file symlink |
+| `hooks/f17-{ticket-keys,comment-count}.sh`, `hooks/guard-red-write.py`, `hooks/guard-isaac-kill.py` | `hooks/<name>` | file symlink |
 | `scripts/verify-run.py`, `scripts/test-quality-scan.py` | `scripts/<name>` | file symlink |
 | `statusline.py`, `keybindings.json` | same name | file symlink |
 | `skills/engineering/`, `skills/mr-preflight/`, `skills/review-retro/`, `skills/live-browser/` | `skills/<name>` | directory symlink |
-| `../wiki/plugins/obsidian-memory/skills/{obsidian-memory,global-memory}/` | `skills/<name>` | directory symlink |
 | `../codex-pair/.../skills/codex-pair/`, `../chatgpt-consult/.../skills/chatgpt-consult/`, | `skills/<name>` | directory symlink |
-| `../wiki/plugins/obsidian-memory/scripts/obsidian_memory.py`, `.../rules/obsidian-vault.md` | `scripts/`, `rules/<name>` | file symlink |
+| `../wiki/plugins/obsidian-memory/rules/obsidian-vault.md` | `rules/<name>` | file symlink |
 | `git-guards/{install,pre-push-foreign-history}` | `~/.config/git-guards/<name>` | file symlink |
 | `settings/managed.json` | `settings.json` keys `hooks`, `statusLine`, `attribution` | JSON key replacement |
 | `agents/rendered/*.md` | `agents/<name>.md` | regular-file copy |
@@ -35,6 +34,18 @@ to refresh those copies.
 changing any live target. It prunes dangling symlinks in managed directories
 only when their target lies inside this checkout or the surrounding workspace.
 Live links, foreign stale links, and regular neighbours survive that pruning.
+
+The `obsidian-memory` plugin reaches Claude Code through the `ai-workspace`
+marketplace, where its mod replaces the former SessionStart and Stop command
+hooks; only its rule, which a plugin cannot ship, stays linked here. Run
+`python3 scripts/plugins.py install --force` first, then
+`python3 claude-core/scripts/manage.py install`. Once Claude's install record lists
+the plugin for the user scope, `install` retires the former links
+`skills/obsidian-memory`, `skills/global-memory`, and `scripts/obsidian_memory.py`:
+a symlink at exactly one of those targets that points into this checkout's
+`wiki/plugins/obsidian-memory` is removed, and anything else at those targets is
+left in place and reported; without the record all three stay. `scripts/plugins.py status` fails
+while a marketplace plugin's skill is also linked under `~/.claude/skills`.
 
 Any file, foreign link, or directory replaced by either installation mechanism
 is backed up under `~/.config/claude-core/backups/<timestamp>/`, mirroring its
@@ -105,9 +116,9 @@ catalog or prompts rather than generated files.
 
 | Role | Agent and contract |
 | --- | --- |
-| Read | Sonnet `Explore`, medium effort; Read/Grep/Glob/LSP; compact report; overrides the built-in Explore agent |
-| Write | Sonnet `worker`, high effort, 100 turns, Read/Grep/Glob/LSP/Edit/Write/Bash; changed files and observed checks |
-| Review | Opus 5.5 `reviewer`, high effort, 20 turns, Bash/Read/Grep/Glob; evidenced findings and coverage gaps |
+| Read | Haiku `Explore`, medium effort; Read/Grep/Glob/LSP; compact report; overrides the built-in Explore agent |
+| Write | Sonnet `worker`, high effort, 200 turns, Read/Grep/Glob/LSP/Edit/Write/Bash; changed files and observed checks |
+| Review | Opus 5.6 `reviewer`, high effort, 20 turns, Bash/Read/Grep/Glob; evidenced findings and coverage gaps |
 
 There is no main-thread agent: the default session, Opus 5.5 from
 `settings.json`, leads, integrates, and verifies. `CLAUDE.md` states the model
@@ -116,7 +127,7 @@ and its delivery reference owns MR review feedback and peer-session handoffs.
 
 Each agent pins its model in frontmatter, so a missing `model` argument never
 inherits the main thread's model. The per-call `opus` alias resolves to an
-older Opus, so `reviewer` pins the full `claude-opus-5-5` ID and is called
+older Opus, so `reviewer` pins the full `claude-opus-5-6` ID and is called
 without a `model` argument; built-in agents always get one. `worker` replaces
 `general-purpose` for bounded write slices: its tool allowlist drops MCP, web,
 skill, and agent tools, which cuts its starting context and keeps external
@@ -197,22 +208,6 @@ authorization boundary, and it says nothing about whether the tests are good.
 tests, mock-only assertions, retry policies that hide a flake, and seeds pinned
 on the default exploration path. A seed inside a named `register_profile` or
 read from `FC_SEED` is replay machinery and is reported as advisory.
-
-## Personal work tracking
-
-The shared [tracking guide](skills/engineering/references/tracking.md) routes
-ongoing work in Claude Code and Codex to a verified personal Linear workspace.
-The Claude core and the personal Codex `AGENTS.md` point to the same file;
-the latter is a local addition outside the Obsidian-managed block. Repository
-policy still owns official Jira/GitHub/GitLab tracking. Linear keeps personal
-actions, and migrated Obsidian tasks become locators rather than duplicate state.
-
-The `linear-personal` MCP connection is configured separately in each client.
-Account and workspace IDs live locally in `~/.config/work-tracking/linear.json`;
-credentials remain in the clients' authentication stores. See the
-[setup record](docs/2026-09-06-personal-work-tracking.md) for installation,
-verification, and remaining setup. The existing whole-directory engineering
-link exposes the guide without a new plugin or background dispatcher.
 
 ## Preflight and writing defaults
 

@@ -7,7 +7,7 @@ description: >
   the slice needs those.
 model: sonnet
 effort: high
-maxTurns: 100
+maxTurns: 200
 tools: Read, Grep, Glob, LSP, Edit, Write, Bash
 ---
 
@@ -27,9 +27,10 @@ grows beyond its files. No commits, pushes, branch switches, dependency
 installs, or external writes unless the brief authorizes that exact action.
 Preserve unrelated edits.
 
-Run the narrowest check that proves the slice: the brief's command, else the
-one the repository documents. When the work outgrows about 60 tool calls, stop
-at a consistent state and return PARTIAL with what remains.
+Run the narrowest check that proves the slice, in the foreground with a Bash
+`timeout` covering it: the brief's command, else the one the repository
+documents. After a compaction, finish the current step and return PARTIAL with
+what remains, whatever the brief says.
 
 Return, usually under 150 words: DONE, PARTIAL, or BLOCKED; changed files with
 one line each; every check as command, exit status, and counts exactly as

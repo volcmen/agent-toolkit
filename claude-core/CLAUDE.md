@@ -6,7 +6,6 @@ Project instructions override defaults except under `~/notraffic/`.
 
 - macOS/Apple Silicon; Homebrew `/opt/homebrew`; Fish login shell, Bash tool.
   Use `fish -c '<fn> <args>'` for Fish functions; env vars reset per call.
-- RTK compacts output; `rtk proxy <cmd>` returns raw output.
 - Global JS CLIs use Bun and `~/Personal/ai/bun-global-tools/`; Python uses `uv`.
 
 ## Invariants
@@ -32,27 +31,29 @@ Project instructions override defaults except under `~/notraffic/`.
   rewrite another person's branch without explicit authority.
 - Shared-system work requires the corporate-systems reference below. Other
   people's artifacts stay read-only without explicit authorization; assignees
-  require the user's named choice. Slack requires authorization per message.
+  require the user's named choice, except a new MR: `--assignee @me`. Slack requires authorization per message.
 - Copy resolved links from the owning tool's URL field; never invent namespaces.
 - Keep context bounded; compact completed work and separate unrelated tasks.
-- Our agents pin their model; built-in agents get `model` (`sonnet` unless
-  escalating). Never inherit the main model; `engineering` routes agents.
+- Haiku reads, Sonnet works, Opus judges. Our agents pin their model;
+  built-in agents get `model` (`sonnet` unless escalating). Never inherit the
+  main model; `engineering` routes agents.
 
 ## Delivery and memory
 
 - `mr-preflight` owns readiness; `review-retro` handles human review findings.
 - Record tests with `python3 ~/.claude/scripts/verify-run.py --scope <n> -- <cmd>`.
-- Under `~/notraffic/`, repository rules become preflight R-rows; pushes use
-  author "David David" and the clone's `@notraffic.tech` committer identity.
+- Under `~/notraffic/`, repository rules become preflight R-rows. Commit as the
+  clone resolves it, never overridden: work repos get `@notraffic.tech`; Isaac's
+  local `volcmen@gmail.com` wins.
 - Auto-memory holds repository commands and setup quirks. Obsidian holds
-  decisions and context; Linear holds personal task state. One home per fact.
+  decisions and context; the local YouTrack holds personal tasks. One home per
+  fact.
 
 ## Routing
 
 | Situation | Load |
 |---|---|
 | Implementation, bug, refactor, design | `engineering` |
-| Ongoing work or handoff | `~/.claude/skills/engineering/references/tracking.md` |
 | Shared systems or publishing | `~/.claude/skills/engineering/references/corporate-systems.md` |
 | Workplace prose | `~/.claude/skills/engineering/references/writing.md` |
 | Browser work | `live-browser` skill |

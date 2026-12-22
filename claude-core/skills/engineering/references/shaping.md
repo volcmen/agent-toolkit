@@ -27,7 +27,9 @@ change.
 
 Beyond a small change, weigh two or three approaches and lead with a
 recommendation; strip speculative features from every option. Several
-independent subsystems: decompose first and shape the first piece.
+independent subsystems: decompose first and shape the first piece. Before
+creating tickets or a branch, decide where the work goes: one combined MR per
+feature per repository ([slicing](slicing.md)).
 
 Hand off verifiable goals — "add validation" becomes "tests for invalid inputs
 fail, then pass". For multi-step work keep a short plan current: step → check.

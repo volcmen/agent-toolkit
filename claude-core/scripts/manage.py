@@ -31,7 +31,7 @@ MANAGED_FILES = (
     "hooks/f17-ticket-keys.sh",
     "hooks/f17-comment-count.sh",
     "hooks/guard-red-write.py",
-    "hooks/guard-desk-kill.py",
+    "hooks/guard-isaac-kill.py",
     "hooks/ticket-key-guard.sh",
     "scripts/verify-run.py",
     "scripts/test-quality-scan.py",
@@ -43,21 +43,19 @@ MANAGED_DIRECTORIES = (
     "skills/live-browser",
 )
 WORKSPACE_MANAGED = (
-    ("wiki/plugins/obsidian-memory/skills/obsidian-memory", "skills/obsidian-memory"),
-    ("wiki/plugins/obsidian-memory/skills/global-memory", "skills/global-memory"),
-    ("wiki/plugins/obsidian-memory/scripts/obsidian_memory.py", "scripts/obsidian_memory.py"),
     ("wiki/plugins/obsidian-memory/rules/obsidian-vault.md", "rules/obsidian-vault.md"),
     ("codex-pair/plugins/codex-pair/skills/codex-pair", "skills/codex-pair"),
     ("chatgpt-consult/plugins/chatgpt-consult/skills/chatgpt-consult", "skills/chatgpt-consult"),
 )
 WORKSPACE_DIRECTORIES = frozenset(
     {
-        "wiki/plugins/obsidian-memory/skills/obsidian-memory",
-        "wiki/plugins/obsidian-memory/skills/global-memory",
         "codex-pair/plugins/codex-pair/skills/codex-pair",
         "chatgpt-consult/plugins/chatgpt-consult/skills/chatgpt-consult",
     }
 )
+RETIRED_PLUGIN_SOURCE = "wiki/plugins/obsidian-memory"
+RETIRED_PLUGIN_ID = "obsidian-memory@ai-workspace"
+RETIRED_LINKS = ("skills/obsidian-memory", "skills/global-memory", "scripts/obsidian_memory.py")
 EXTERNAL_MANAGED_FILES = (
     ("git-guards/install", ".config/git-guards/install"),
     ("git-guards/pre-push-foreign-history", ".config/git-guards/pre-push-foreign-history"),
@@ -66,13 +64,13 @@ REQUIRED_DIRECTORY_FILES = {
     "skills/engineering": (
         "SKILL.md",
         "references/shaping.md",
+        "references/slicing.md",
         "references/minimalism.md",
         "references/debugging.md",
         "references/verification.md",
         "references/second-opinion.md",
         "references/writing.md",
         "references/delivery.md",
-        "references/tracking.md",
     ),
     "skills/mr-preflight": (
         "SKILL.md",
@@ -366,7 +364,7 @@ def agent_package_problems() -> list[str]:
     explore = CLAUDE_SOURCE / "Explore.md"
     if explore.is_file():
         text = explore.read_text(encoding="utf-8")
-        for required in ("name: Explore", "model: sonnet", "effort: medium"):
+        for required in ("name: Explore", "model: haiku", "effort: medium"):
             if required not in text:
                 problems.append(f"Explore.md is missing {required!r}")
 
@@ -376,9 +374,9 @@ def agent_package_problems() -> list[str]:
         return problems + [f"agents/agents.json: {exc}"]
     by_id = {agent["id"]: agent for agent in catalog.get("agents", [])}
     expected_models = {
-        "repo-explorer": "sonnet",
+        "repo-explorer": "haiku",
         "worker": "sonnet",
-        "reviewer": "claude-opus-5-5",
+        "reviewer": "claude-opus-5-6",
     }
     if set(by_id) != set(expected_models):
         problems.append(f"agents.json must define exactly {', '.join(expected_models)}")
@@ -512,12 +510,16 @@ def replace_with_link(source: Path, target: Path, backups: BackupStore) -> None:
     temporary.replace(target)
 
 
-def points_into_managed_root(link: Path) -> bool:
+def points_into(link: Path, *roots: Path) -> bool:
     target = Path(os.readlink(link))
     if not target.is_absolute():
         target = link.parent / target
     normalized = Path(os.path.normpath(target))
-    return any(normalized == root or root in normalized.parents for root in (ROOT, REPO_ROOT))
+    return any(normalized == root or root in normalized.parents for root in roots)
+
+
+def points_into_managed_root(link: Path) -> bool:
+    return points_into(link, ROOT, REPO_ROOT)
 
 
 def prune_stale_links() -> list[Path]:
@@ -530,6 +532,34 @@ def prune_stale_links() -> list[Path]:
                 child.unlink()
                 pruned.append(child)
     return pruned
+
+
+def retired_plugin_installed() -> bool:
+    record = CLAUDE_HOME / "plugins" / "installed_plugins.json"
+    try:
+        plugins = json.loads(record.read_text(encoding="utf-8")).get("plugins", {})
+    except (OSError, ValueError, AttributeError):
+        return False
+    records = plugins.get(RETIRED_PLUGIN_ID) if isinstance(plugins, dict) else None
+    return isinstance(records, list) and any(
+        isinstance(entry, dict) and entry.get("scope") == "user" for entry in records
+    )
+
+
+def retire_plugin_links() -> tuple[list[Path], list[Path]]:
+    retired: list[Path] = []
+    left: list[Path] = []
+    if not retired_plugin_installed():
+        return retired, left
+    plugin = REPO_ROOT / RETIRED_PLUGIN_SOURCE
+    for rel in RETIRED_LINKS:
+        target = CLAUDE_HOME / rel
+        if target.is_symlink() and points_into(target, plugin):
+            target.unlink()
+            retired.append(target)
+        elif target.exists() or target.is_symlink():
+            left.append(target)
+    return retired, left
 
 
 def install_links(backups: BackupStore) -> list[Path]:
@@ -585,6 +615,13 @@ def cmd_install(_: argparse.Namespace) -> int:
     backups = BackupStore()
     for path in prune_stale_links():
         print(f"pruned {path}")
+    retired, left = retire_plugin_links()
+    if not retired_plugin_installed():
+        print(f"kept the former {RETIRED_PLUGIN_ID} links until `python3 scripts/plugins.py install --force` has installed the plugin")
+    for path in retired:
+        print(f"retired {path}")
+    for path in left:
+        print(f"left {path}: not a link into {REPO_ROOT / RETIRED_PLUGIN_SOURCE}")
     changed = install_links(backups)
     for path in changed:
         print(f"linked {path}")

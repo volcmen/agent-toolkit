@@ -9,7 +9,6 @@ authorised actor; the agent acts as their hands, never as a peer in the org.
 |---|---|---|
 | Jira | official team work state | — |
 | GitLab | code and merge requests **only** | never create an issue, in any project, personal namespace or company group |
-| Linear | the operator's personal tracker | never team work others depend on |
 | Slack | team communication | never post, DM, or react without explicit authorisation for that message |
 
 ## Authorisation by effect, not by intention
@@ -152,7 +151,8 @@ an owner seems obvious, report the candidate in chat and leave the field empty.
 Never reassign for QA handoff — the QA person goes in `QA Assignee`
 (`customfield_10401`) and the developer stays as assignee.
 
-On creation: a new GitLab MR is assigned to the operator (David David); Jira
+On creation: a new GitLab MR is assigned to the operator with
+`glab mr create --assignee @me`, which needs no further authorisation; Jira
 sets reporter automatically, so a new Jira ticket is left unassigned unless the
 operator says otherwise.
 
