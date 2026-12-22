@@ -56,7 +56,7 @@ the reported check output before relying on them.
 
 - `Explore` on Haiku: one bounded read-only repository question → a compact
   report.
-- `worker` on Sonnet: one bounded implementation, fix, test, or analysis slice
+- `worker` on Sonnet 5.6: one bounded implementation, fix, test, or analysis slice
   → changed files and observed checks.
 - `reviewer` on Opus 5.6: one completed diff, MR head, or set of review
   comments → evidenced findings and coverage gaps; `mr-preflight` and review

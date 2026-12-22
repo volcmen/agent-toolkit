@@ -117,18 +117,18 @@ catalog or prompts rather than generated files.
 | Role | Agent and contract |
 | --- | --- |
 | Read | Haiku `Explore`, medium effort; Read/Grep/Glob/LSP; compact report; overrides the built-in Explore agent |
-| Write | Sonnet `worker`, high effort, 200 turns, Read/Grep/Glob/LSP/Edit/Write/Bash; changed files and observed checks |
+| Write | Sonnet 5.6 `worker`, high effort, 200 turns, Read/Grep/Glob/LSP/Edit/Write/Bash; changed files and observed checks |
 | Review | Opus 5.6 `reviewer`, high effort, 20 turns, Bash/Read/Grep/Glob; evidenced findings and coverage gaps |
 
-There is no main-thread agent: the default session, Opus 5.5 from
+There is no main-thread agent: the default session, `opus` from
 `settings.json`, leads, integrates, and verifies. `CLAUDE.md` states the model
 rule; the `engineering` skill's Delegation section routes agents and models,
 and its delivery reference owns MR review feedback and peer-session handoffs.
 
 Each agent pins its model in frontmatter, so a missing `model` argument never
-inherits the main thread's model. The per-call `opus` alias resolves to an
-older Opus, so `reviewer` pins the full `claude-opus-5-6` ID and is called
-without a `model` argument; built-in agents always get one. `worker` replaces
+inherits the main thread's model. The per-call aliases can
+resolve to an older model, so `reviewer` pins the full `claude-opus-5-6` ID and
+`worker` pins `claude-sonnet-5-6`; both are called without a `model` argument; built-in agents always get one. `worker` replaces
 `general-purpose` for bounded write slices: its tool allowlist drops MCP, web,
 skill, and agent tools, which cuts its starting context and keeps external
 writes in the main thread. Review feedback runs in the main thread, which can

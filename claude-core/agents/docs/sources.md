@@ -30,7 +30,7 @@ Code 2.1.280 on 2026-09-23.
 
 Claude Code loads personal agents from `~/.claude/agents/`. A user or project
 agent named exactly `Explore` overrides the built-in Explore agent and keeps its
-own `model` field; this project uses `model: sonnet`. User agents take
+own `model` field; this project uses `model: haiku`. User agents take
 precedence over plugin agents, while project, session, and managed scopes have
 higher precedence than user scope.
 
@@ -51,7 +51,9 @@ and the caller can resume the subagent.
 The Agent tool's per-call `model` accepts only the `sonnet`, `opus`, `haiku`,
 and `fable` aliases. Observed on 2026-09-23, a subagent given `opus` ran on
 `claude-opus-5` while the main thread's `opus[1m]` ran on `claude-opus-5-5`;
-frontmatter accepts full model IDs, so `reviewer` pins `claude-opus-5-6`.
+frontmatter accepts full model IDs, so `reviewer` pins `claude-opus-5-6` and
+`worker` pins `claude-sonnet-5-6`. Observed on 2026-12-22, `sonnet` still ran
+5.5 in sessions opened on 2.1.353 and in the first run after an update.
 
 Claude Code watches existing `~/.claude/agents/` and `.claude/agents/`
 directories and uses added or edited definitions within seconds. Restart only

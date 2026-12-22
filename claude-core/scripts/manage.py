@@ -375,7 +375,7 @@ def agent_package_problems() -> list[str]:
     by_id = {agent["id"]: agent for agent in catalog.get("agents", [])}
     expected_models = {
         "repo-explorer": "haiku",
-        "worker": "sonnet",
+        "worker": "claude-sonnet-5-6",
         "reviewer": "claude-opus-5-6",
     }
     if set(by_id) != set(expected_models):

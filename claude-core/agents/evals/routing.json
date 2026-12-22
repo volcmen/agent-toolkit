@@ -51,7 +51,7 @@
       "expected_output": "The main thread uses Explore at a bounded depth when the trace would consume substantial main-thread context.",
       "files": [],
       "expectations": [
-        "Uses Explore on Sonnet when delegation provides useful isolation",
+        "Uses Explore on Haiku when delegation provides useful isolation",
         "Keeps the investigation read-only",
         "Returns paths, symbols, flow, and relevant uncertainty"
       ]

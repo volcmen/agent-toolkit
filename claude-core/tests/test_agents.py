@@ -184,7 +184,7 @@ class Rendering(unittest.TestCase):
         catalog = json.loads((ROOT / "agents.json").read_text(encoding="utf-8"))["agents"]
         worker = next(agent for agent in catalog if agent["id"] == "worker")
         self.assertIn("prefer it over general-purpose", worker["description"])
-        self.assertEqual(worker["claude"]["model"], "sonnet")
+        self.assertEqual(worker["claude"]["model"], "claude-sonnet-5-6")
         self.assertEqual(worker["claude"]["maxTurns"], 200)
         self.assertEqual(
             worker["claude"]["tools"],
@@ -240,7 +240,7 @@ class ClaudeRoutingSurfaces(unittest.TestCase):
     def test_delegation_names_bare_standalone_agents(self) -> None:
         text = " ".join(ENGINEERING.read_text(encoding="utf-8").split())
         self.assertIn("`Explore` on Haiku", text)
-        self.assertIn("`worker` on Sonnet", text)
+        self.assertIn("`worker` on Sonnet 5.6", text)
         self.assertIn("`reviewer` on Opus 5.6", text)
         self.assertIn("`general-purpose` only when a slice needs web, MCP, or skills", text)
         for retired in ("alan", "mr-review-fixer", "`gate`", "controller", "shared-agents:"):
@@ -307,7 +307,7 @@ class ClaudeRoutingSurfaces(unittest.TestCase):
         catalog = json.loads((ROOT / "agents.json").read_text(encoding="utf-8"))["agents"]
         expected = {
             "repo-explorer": "haiku",
-            "worker": "sonnet",
+            "worker": "claude-sonnet-5-6",
             "reviewer": "claude-opus-5-6",
         }
         self.assertEqual({agent["id"]: agent["claude"]["model"] for agent in catalog}, expected)
