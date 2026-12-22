@@ -2,82 +2,8 @@ import type { On } from 'claude-code'
 import { describe, expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-const VAULT = '/vaults/main'
-const RECALL_TOOL = 'mcp__obsidian-memory__memory_recall'
-const TASKS_TOOL = 'mcp__obsidian-memory__memory_tasks'
-const CAPTURE_TOOL = 'mcp__obsidian-memory__memory_capture'
-const QUERY = 'how did we decide to shard the billing queue'
-
-type Reply = { exitCode?: number; stdout: string; stderr?: string }
-type Call = { argv: readonly string[]; verb: string; args: readonly string[]; stdin: string | undefined; timeoutMs: number | undefined }
-type Script = (call: Call) => Reply | undefined
-
-const statusJson = (overrides: Record<string, unknown> = {}) =>
-  JSON.stringify({ ok: true, vault: VAULT, project: 'alpha', counts: { tasks_open: 3, inbox: 2 }, commit: { enabled: true, state: 'ok', streak: 0, index_lock_age_seconds: null }, index: {}, attention: [], ...overrides })
-
-const recallJson = (...paths: string[]) => JSON.stringify({ results: paths.map(path => ({ path, snippet: `about ${path}` })), abstained: false, degraded: false })
-
-const harness = (on: On, script: Script) => {
-  const calls: Call[] = []
-  const session = { transcriptPath: '' }
-  const logs: string[] = []
-  const statuses: (string | undefined)[] = []
-  const registered: { tools: Record<string, unknown>[]; commands: string[] } = { tools: [], commands: [] }
-  const prompts: { text: string; context: readonly string[] | undefined }[] = []
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('prompt.context', (_, e) => ({ blocks: e.blocks }))
-  on('session.info', () => ({ value: { transcriptPath: session.transcriptPath } }))
-  on('session.id', () => ({ value: 'session-under-test' }))
-  on('session.cwd', () => ({ value: '/work/alpha' }))
-  on('tool.register', (_, e) => {
-    registered.tools.push(e)
-    return { value: { tool: e.name } }
-  })
-  on('command.register', (_, e) => {
-    registered.commands.push(e.name)
-    return { value: { command: e.name } }
-  })
-  on('ui.log', (_, e) => {
-    logs.push(e.text)
-    return { value: undefined }
-  })
-  on('ui.status', (_, e) => {
-    statuses.push(e.text)
-    return { value: undefined }
-  })
-  on('process.run', (_, e) => {
-    const [, , verb = '', ...args] = e.argv
-    const call: Call = { argv: e.argv, verb: e.argv[0] === 'sh' ? 'sh' : verb, args, stdin: e.init?.stdin, timeoutMs: e.init?.timeoutMs }
-    calls.push(call)
-    const reply = script(call)
-    if (reply === undefined) throw new Error('not runnable')
-    return { value: { exitCode: reply.exitCode ?? 0, stdout: reply.stdout, stderr: reply.stderr ?? '', isStdoutTruncated: false, isStderrTruncated: false } }
-  })
-  on('prompt.submit', (_, e) => {
-    prompts.push({ text: e.text, context: e.context })
-    return { text: e.text }
-  })
-  on('turn.complete', () => ({ text: '' }))
-  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
-  return { calls, logs, statuses, registered, prompts, session }
-}
-
-const healthy: Script = ({ verb }) => {
-  if (verb === 'status') return { stdout: statusJson() }
-  if (verb === 'session-start') return { stdout: '<obsidian-memory>\nZEBRAQUARTZ\n</obsidian-memory>\n' }
-  if (verb === 'stop') return { stdout: '{}\n' }
-  return undefined
-}
-
-const begin = ($: Engine) => $.session.start({ cwd: '/work/alpha', surface: null, isInteractive: false })
-
-const verbs = (calls: readonly Call[]) => calls.map(call => call.verb)
-
-const finished = (extra: Record<string, unknown> = {}) => ({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' as const, ...extra })
-
-const typed = (text: string, extra: Record<string, unknown> = {}) => ({ text, wait: false, origin: { kind: 'composer' as const }, ...extra })
-
-const submitTyped = ($: Engine, text: string, extra: Record<string, unknown> = {}) => $.prompt.submit(typed(text, extra) as never)
+import { CAPTURE_TOOL, QUERY, RECALL_TOOL, TASKS_TOOL, VAULT, begin, finished, harness, healthy, recallJson, statusJson, submitTyped, typed, verbs } from './harness'
+import type { Call, Reply, Script } from './harness'
 
 describe('context capsule', () => {
   test('adds one named block after the existing ones and sends the session to the CLI', async ($, on) => {

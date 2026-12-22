@@ -43,7 +43,7 @@ Resolve the vault root from `~/.config/obsidian-memory/config.json`.
 ## Capture
 
 `capture --kind inbox|task --title TITLE [--project NAME] [--json]` (the
-`memory_capture` tool in Claude Code and Antigravity) is the write verb for
+`memory_capture` tool in Claude Code) is the write verb for
 fleeting items and tasks. The title is one line of at most 200 characters; an
 inbox body, at most 20,000 characters, arrives on standard input. The
 `memory_capture` tool and the mod use the same limits. The CLI and the

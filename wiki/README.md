@@ -1,7 +1,7 @@
 # Personal Wiki integration
 
 This project is the canonical source for the Obsidian knowledge and durable
-memory integration shared by Codex, Claude Code, and Antigravity (`agy`).
+memory integration shared by Codex and Claude Code.
 
 The marketplace itself is workspace-wide: this project owns
 `plugins/obsidian-memory/` and nothing else about distribution. See
@@ -12,10 +12,9 @@ The marketplace itself is workspace-wide: this project owns
 
 - `ARCHITECTURE.md`: lifecycle, trust boundaries, and source map.
 - `plugins/obsidian-memory`: cross-agent plugin source: the CLI, the skills, the
-  Claude Code mod (`hooks/`), the Codex hooks (`codex/hooks.json`), and the
-  Antigravity bundle templates (`antigravity/`).
+  Claude Code mod (`hooks/`), and the Codex hooks (`codex/hooks.json`).
 - `scripts/check.py`: read-only local and CI validation.
-- `scripts/install.py`: configure and install all three agent integrations.
+- `scripts/install.py`: configure and install both agent integrations.
 - `scripts/update.py`: validate, refresh, and reinstall updated plugin versions.
 
 ## Install
@@ -29,10 +28,7 @@ The installer:
 1. Creates the local vault configuration.
 2. Symlinks the canonical policy into Claude Code's dedicated rules directory,
    maintains a marked policy block in Codex's global `AGENTS.md` (preserving
-   unrelated personal guidance), and stages the native Antigravity plugin bundle
-   under `~/.gemini/config/plugins/obsidian-memory/` (linking `skills/`,
-   `rules/AGENTS.md`, and `scripts/obsidian_memory.py`, with `hooks.json` and
-   `mcp_config.json`).
+   unrelated personal guidance).
 3. If the upstream `claude-obsidian` marketplace is present, symlinks its
    skill collection into Codex so upstream skill updates are shared live.
 4. Removes the superseded legacy global Claude hooks after backing up settings.
@@ -56,28 +52,29 @@ inspect the two `obsidian-memory` commands declared in `codex/hooks.json`, and
 trust them. Trust is tied to the hook definition, so changed hooks require a new
 review.
 
-Antigravity (`agy`) automatically discovers `~/.gemini/config/plugins/obsidian-memory/`,
-loading `obsidian-memory` and `global-memory` skills, `rules/AGENTS.md`, the
-`SessionStart` and `Stop` hooks (`--agent agy`), and the `mem` stdio MCP server
-(`obsidian_memory.py mcp`), which exposes `memory_recall`, `memory_tasks`, and
-`memory_capture` on the host outside the terminal command sandbox. If you run
-`agy --sandbox` and want shell commands or unprompted direct Markdown writes in
-the vault, add `write_file(/absolute/path/to/Obsidian Vault)`,
-`write_file(~/.config/obsidian-memory)`, and `write_file(~/.cache/qmd)` (with
-absolute paths) to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`.
-
 ## Claude Code mod
 
 The mod runs the same CLI verbs as the Codex hooks and adds:
 
 - The session capsule, delivered as one named context block.
-- Tools `memory_recall` (always listed), `memory_tasks`, and `memory_capture`
-  (deferred), named `mcp__obsidian-memory__<name>`. Like any tool they need a
-  permission grant: allow them when Claude Code asks, or add the three names to
-  your Claude Code permission rules.
-- The `/obsidian` command: `/obsidian [status | recall <query> | tasks
-  [project] | doctor | save]`. Without an argument it shows `status`; `save`
-  asks the agent to write a journal checkpoint.
+- Tools `memory_recall` (always listed in `always` mode), `memory_tasks`, and
+  `memory_capture` (deferred), named `mcp__obsidian-memory__<name>`. Like any
+  tool they need a permission grant: allow them when Claude Code asks, or add
+  the three names to your Claude Code permission rules.
+- The `/obsidian` command, also `/vault`: `/vault [on | off | status | recall
+  <query> | tasks [project] | doctor | save]`. Bare `/vault` turns vault memory
+  on when it is off and shows `status` when it is on; `save` asks the agent to
+  write a journal checkpoint.
+- Plugin option `activation`: `always` (default) starts every session with vault
+  memory on, exactly as before. `manual` starts it off and `/vault` turns it on
+  for that session and its subagents. While off, the mod registers no tools,
+  adds no capsule, runs no CLI process (no `status`, `stop`, recall or digest),
+  hides the two plugin skills from the skill listing, and denies stale tool
+  calls; `/vault off` returns to that state. The on/off flag is kept with the
+  conversation (it survives resume, `/clear` resets it to the option). In
+  `manual` mode `/vault on` also delivers `rules/obsidian-vault.md`, which the
+  `manual` profile does not install as a rule, and the status line starts with
+  `vault on`.
 - A status line that shows the first `status` attention row, for example a
   deferred commit or an `index.lock` older than ten minutes, and nothing
   otherwise. These warnings are not sent to the model.
@@ -89,8 +86,11 @@ The mod runs the same CLI verbs as the Codex hooks and adds:
   words starts a fast recall and the mod appends at most three precision-filtered hits, marked as
   untrusted reference data, beside the prompt. Injected paths are logged to the
   interface. `autoRecall` is a user option declared in the Claude plugin manifest.
-- With `auto_digest` enabled, a digest of the ended session at session end; the
-  `digest --pending` catch-up at the next start is the backstop.
+- With `auto_digest` enabled, a digest of the ended session at session end
+  (the whole session, even when `/vault` turned memory on late); the
+  `digest --pending` catch-up at the next start is the backstop, but the Claude
+  catch-up skips a profile whose `activation` is `manual`, so a session that
+  crashes while on gets no catch-up digest there.
 
 Inspect memory health from any shell:
 
@@ -147,17 +147,19 @@ removing it, then retry the commit. The hook does not remove Git-owned locks
 automatically.
 
 Session digests are off by default. `digest --session PATH|--recent [N]` prints a
-deterministic, allow-list outline of a Claude Code, Codex, or Antigravity
+deterministic, allow-list outline of a Claude Code or Codex
 transcript, and
 `--write` stores it under `projects/<project>/journal/auto/`, create-once; an
 existing digest is regenerated only when its transcript is newer and the note
 is a `session-digest` of the same session. `--cwd DIR` selects the directory
 for `--recent`. Setting `"auto_digest": true` in the local configuration makes
 `session-start` spawn a detached, model-free catch-up that digests up to three
-finished sessions of the current project; the spawn is all it does. Digests are
+finished sessions of the current project; the spawn is all it does. The Claude
+catch-up skips a config root whose settings set `activation: manual` for this
+plugin. Digests are
 excluded from recall unless `recall --include-digests` is passed.
 
-Start new Claude Code, Codex, and Antigravity threads after installation.
+Start new Claude Code and Codex threads after installation.
 
 For an existing local configuration, refresh only the project-owned guidance
 without rewriting `config.json`:

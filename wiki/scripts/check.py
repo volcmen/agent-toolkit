@@ -5,15 +5,11 @@ from __future__ import annotations
 
 import argparse
 import ast
-import importlib.util
-import io
 import json
 import re
 import shutil
 import subprocess
 import sys
-import tempfile
-from contextlib import redirect_stdout
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -234,63 +230,8 @@ def validate_hook_document(document: Any) -> None:
                     )
 
 
-def validate_agy_hook_document(document: Any) -> None:
-    require(isinstance(document, dict), "antigravity/hooks.json must contain an object")
-    require(
-        set(document) == {"obsidian-memory"},
-        "antigravity/hooks.json must declare exactly the obsidian-memory hook group",
-    )
-    events = document["obsidian-memory"]
-    require(
-        isinstance(events, dict) and set(events) == {"SessionStart", "Stop"},
-        "antigravity/hooks.json must declare SessionStart and Stop",
-    )
-    expected = {
-        "SessionStart": 'python3 "./scripts/obsidian_memory.py" session-start --agent agy',
-        "Stop": 'python3 "./scripts/obsidian_memory.py" stop --agent agy',
-    }
-    for event, handlers in events.items():
-        require(
-            isinstance(handlers, list) and len(handlers) == 1,
-            f"antigravity {event} must define one flat handler",
-        )
-        handler = handlers[0]
-        require(isinstance(handler, dict), f"antigravity {event} handler must be an object")
-        require(handler.get("type") == "command", f"antigravity {event} handler must be command")
-        require(
-            isinstance(handler.get("timeout"), int) and handler["timeout"] > 0,
-            f"antigravity {event} timeout must be positive",
-        )
-        require(
-            handler.get("command") == expected[event],
-            f"antigravity {event} command is not canonical",
-        )
-
-
-def validate_agy_mcp_document(document: Any) -> None:
-    require(isinstance(document, dict), "antigravity/mcp_config.json must contain an object")
-    expected = {
-        "mcpServers": {
-            "mem": {
-                "command": "python3",
-                "args": ["${PLUGIN_ROOT}/scripts/obsidian_memory.py", "mcp"],
-            }
-        }
-    }
-    require(
-        document == expected,
-        "antigravity/mcp_config.json does not match the canonical stdio MCP configuration",
-    )
-
-
 def validate_hooks() -> None:
     validate_hook_document(load_json("plugins/obsidian-memory/codex/hooks.json"))
-    validate_agy_hook_document(load_json("plugins/obsidian-memory/antigravity/hooks.json"))
-    validate_agy_mcp_document(load_json("plugins/obsidian-memory/antigravity/mcp_config.json"))
-    require(
-        (PLUGIN / "antigravity" / "logo.svg").is_file(),
-        "antigravity/logo.svg is missing",
-    )
     require(
         not (PLUGIN / "hooks" / "hooks.json").exists(),
         "hooks/hooks.json must not exist: Claude Code would load it beside hooks/mod.json",
@@ -300,36 +241,6 @@ def validate_hooks() -> None:
         "hooks/mod.json must be exactly {\"modules\": [\"./register.ts\"]}",
     )
     require((PLUGIN / "hooks" / "register.ts").is_file(), "hooks/register.ts is missing")
-
-
-def validate_agy_plugin() -> None:
-    spec = importlib.util.spec_from_file_location("wiki_install", ROOT / "scripts" / "install.py")
-    require(spec is not None and spec.loader is not None, "cannot load scripts/install.py")
-    module = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(module)
-    with tempfile.TemporaryDirectory() as temp:
-        staged = Path(temp) / "obsidian-memory"
-        with redirect_stdout(io.StringIO()):
-            module.install_agy_plugin(staged, replace=False)
-        require(
-            module.agy_plugin_status(staged, Path(temp) / "missing-config.json") == "current",
-            "staged Antigravity plugin failed agy_plugin_status",
-        )
-        if shutil.which("agy") is None:
-            print("skipped: agy CLI not found (agy plugin validate not run)")
-            return
-        result = subprocess.run(
-            ["agy", "plugin", "validate", str(staged), "--strict", "--json"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if result.returncode:
-            tail = "\n".join((result.stdout + result.stderr).strip().splitlines()[-15:])
-            raise ValidationError(
-                f"agy plugin validate exited {result.returncode}:\n{tail}"
-            )
 
 
 def validate_claude_mod() -> None:
@@ -1464,7 +1375,6 @@ def main() -> int:
         ("plugin manifests", validate_manifests),
         ("hook contract", validate_hooks),
         ("claude mod gate", validate_claude_mod),
-        ("antigravity plugin gate", validate_agy_plugin),
         ("configuration example", validate_config_example),
         ("global record schema", validate_global_record_schema),
         ("memory governance and evals", validate_memory_policy),

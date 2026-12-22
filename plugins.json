@@ -36,7 +36,35 @@
           "Show the open tasks related to this project."
         ]
       },
-      "claude_delivery": "claude-core"
+      "claude": {
+        "profiles": {
+          "~/.claude-personal": {
+            "activation": "manual"
+          }
+        },
+        "userConfig": {
+          "activation": {
+            "type": "string",
+            "title": "Activation",
+            "description": "always starts every session with vault memory on; manual keeps it off until you type /vault",
+            "options": [
+              "always",
+              "manual"
+            ],
+            "default": "always"
+          },
+          "autoRecall": {
+            "type": "string",
+            "title": "Automatic recall",
+            "description": "strict injects up to three vault hits before a typed prompt that starts its own turn; off never does",
+            "options": [
+              "off",
+              "strict"
+            ],
+            "default": "off"
+          }
+        }
+      }
     },
     {
       "name": "codex-pair",
@@ -130,37 +158,6 @@
         ]
       },
       "claude_delivery": "none"
-    },
-    {
-      "name": "session-bg",
-      "displayName": "Session BG",
-      "source": "./session-bg/plugin",
-      "version": "1.0.0",
-      "description": "Drives per-pane animated terminal backgrounds from live Claude Code / Codex session state.",
-      "category": "Developer Tools",
-      "keywords": [
-        "terminal",
-        "background",
-        "animation",
-        "tattoy",
-        "session-state",
-        "claude-code",
-        "codex"
-      ],
-      "license": "MIT",
-      "codex": {
-        "shortDescription": "Live per-pane animated terminal backgrounds driven by session state.",
-        "longDescription": "Feeds live Claude Code / Codex session state (mode, active tool, subagent count, prompts) into a per-pane control channel that the sbg-fx Tattoy plugin reads to drive an animated terminal background — idle, thinking, running a tool, waiting on a prompt, compacting, and more.",
-        "capabilities": [
-          "Read",
-          "Write"
-        ],
-        "defaultPrompt": [
-          "Show the current session-bg state for this pane.",
-          "Switch this pane's background effect.",
-          "Tune the background animation's density, speed, and hue."
-        ]
-      }
     }
   ],
   "renames": {

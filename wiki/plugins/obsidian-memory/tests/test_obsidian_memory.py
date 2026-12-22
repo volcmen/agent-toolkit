@@ -12001,6 +12001,34 @@ class DigestTests(unittest.TestCase):
             self.run_pending(config, cwd, env)
             self.assertEqual(len(self.written(vault)), 1)
 
+    def test_pending_skips_a_claude_root_that_sets_activation_manual(self) -> None:
+        manual = {"pluginConfigs": {"obsidian-memory@ai-workspace": {"options": {"activation": "manual"}}}}
+        cases = [
+            (manual, False),
+            ({"pluginConfigs": {"obsidian-memory@other": {"options": {"activation": "manual"}}}}, False),
+            ({"pluginConfigs": {"obsidian-memory@ai-workspace": {"options": {"activation": "always"}}}}, True),
+            ({"pluginConfigs": {"demo@ai-workspace": {"options": {"activation": "manual"}}}}, True),
+            ({"pluginConfigs": ["malformed"]}, True),
+            ({"pluginConfigs": {"obsidian-memory@x": "malformed"}}, True),
+            (None, True),
+        ]
+        for settings, digested in cases:
+            with self.subTest(settings=settings), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                vault, config, cwd, claude, codex, env = self.pending_world(root)
+                self.add_session(claude, cwd, "99999999-manual", 3600)
+                if settings is not None:
+                    (claude / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+                self.run_pending(config, cwd, env)
+                self.assertEqual(len(self.written(vault)), 1 if digested else 0)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault, config, cwd, claude, codex, env = self.pending_world(root)
+            self.add_session(claude, cwd, "99999999-broken", 3600)
+            (claude / "settings.json").write_text("{not json", encoding="utf-8")
+            self.run_pending(config, cwd, env)
+            self.assertEqual(len(self.written(vault)), 1)
+
     def test_pending_stops_cleanly_when_the_wall_clock_budget_is_spent(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -12587,27 +12615,28 @@ class TasksAndCaptureTests(unittest.TestCase):
             payload = MODULE.recall_payload(loaded, "zebracorn", "fast", 10, provider="native")
             self.assertEqual([hit["path"] for hit in payload["results"]], ["wiki/known.md"])
 
-    def test_mcp_capture_refuses_oversize_input_instead_of_truncating(self) -> None:
+    def test_capture_refuses_oversize_input_instead_of_truncating(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             vault, config, cwd = self.make_world(root)
 
-            def call(**arguments: str) -> dict:
-                with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config)}):
-                    return MODULE.mcp_call_tool(
-                        {"name": "memory_capture", "arguments": {"kind": "inbox", "cwd": str(cwd), **arguments}}
-                    )
+            def call(title: str, body: str = "") -> tuple[int, str, str]:
+                return self.run_cli(
+                    config, "capture", "--kind=inbox", "--json", f"--title={title}", stdin=body, cwd=cwd
+                )
 
-            long_title = call(title="t" * (MODULE.CAPTURE_TITLE_MAX_CHARS + 1))
-            long_body = call(title="ok", body="b" * (MODULE.CAPTURE_BODY_MAX_CHARS + 1))
-            self.assertIs(long_title["isError"], True)
-            self.assertIn("title must be", long_title["content"][0]["text"])
-            self.assertIs(long_body["isError"], True)
-            self.assertIn("body must be at most", long_body["content"][0]["text"])
+            long_title = call("t" * (MODULE.CAPTURE_TITLE_MAX_CHARS + 1))
+            long_body = call("ok", "b" * (MODULE.CAPTURE_BODY_MAX_CHARS + 1))
+            self.assertEqual((long_title[0], long_title[1]), (2, ""))
+            self.assertIn("title must be", long_title[2])
+            self.assertEqual((long_body[0], long_body[1]), (2, ""))
+            self.assertIn("body must be at most", long_body[2])
             self.assertEqual(self.tree(vault / "inbox"), {})
-            accepted = call(title="ok", body="b" * MODULE.CAPTURE_BODY_MAX_CHARS)
-            self.assertEqual(accepted["structuredContent"]["status"], "written")
-            written = (vault / accepted["structuredContent"]["path"]).read_text(encoding="utf-8")
+            accepted = self.capture(
+                config, "--kind=inbox", "--title=ok", stdin="b" * MODULE.CAPTURE_BODY_MAX_CHARS, cwd=cwd
+            )
+            self.assertEqual(accepted["status"], "written")
+            written = (vault / accepted["path"]).read_text(encoding="utf-8")
             self.assertIn("b" * MODULE.CAPTURE_BODY_MAX_CHARS, written)
 
     def test_capture_inbox_title_bounds_and_slug(self) -> None:
@@ -12978,327 +13007,10 @@ class TasksAndCaptureTests(unittest.TestCase):
                 self.assertIs(json.loads(out)["auto_digest"], value)
 
 
-class AntigravityIntegrationTests(unittest.TestCase):
-    def make_world(self, root: Path) -> tuple[Path, Path, Path]:
-        vault = root / "vault"
-        (vault / "wiki").mkdir(parents=True)
-        (vault / "projects" / "alpha" / "tasks").mkdir(parents=True)
-        (vault / "projects" / "alpha" / "journal").mkdir(parents=True)
-        (vault / "daily").mkdir()
-        (vault / "inbox").mkdir()
-        (vault / "wiki" / "hot.md").write_text("Global capsule line\n", encoding="utf-8")
-        (vault / "projects" / "alpha" / "hot.md").write_text(
-            "Alpha resume capsule\n", encoding="utf-8"
-        )
-        (vault / "wiki" / "tasks.md").write_text("- [ ] Global open\n", encoding="utf-8")
-        (vault / "projects" / "alpha" / "tasks" / "TODO.md").write_text(
-            "- [ ] Alpha open\n", encoding="utf-8"
-        )
-        (vault / "projects" / "alpha" / "decision.md").write_text(
-            "---\ntype: decision\nstatus: accepted\ndate: 2026-12-01\n---\n# Quartz migration\nWe adopted quartz routing for alpha.\n",
-            encoding="utf-8",
-        )
-        config = root / "config.json"
-        config.write_text(
-            json.dumps(
-                {
-                    "vault": str(vault),
-                    "auto_commit": False,
-                    "recall_provider": "native",
-                }
-            ),
-            encoding="utf-8",
-        )
-        cwd = root / "home" / "code" / "alpha"
-        cwd.mkdir(parents=True)
-        return vault, config, cwd
+class HookBoundaryTests(unittest.TestCase):
+    """Randomized input boundaries of the Codex hook helpers."""
 
-    def run_cli(self, config: Path, *argv: str, stdin: str = "", cwd: Path | None = None):
-        out, err = io.StringIO(), io.StringIO()
-        with (
-            mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_CONFIG": str(config)}),
-            mock.patch.object(sys, "argv", ["obsidian_memory.py", *argv]),
-            mock.patch.object(sys, "stdin", io.StringIO(stdin)),
-            mock.patch.object(MODULE.Path, "home", return_value=config.parent / "home"),
-            contextlib.redirect_stdout(out),
-            contextlib.redirect_stderr(err),
-        ):
-            previous = Path.cwd()
-            if cwd is not None:
-                os.chdir(cwd)
-            try:
-                code = MODULE.main()
-            finally:
-                os.chdir(previous)
-        return code, out.getvalue(), err.getvalue()
-
-    def test_agy_session_start_emits_protojson_and_resolves_workspace_and_conversation(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            vault, config, cwd = self.make_world(root)
-            payload = json.loads(config.read_text(encoding="utf-8"))
-            payload["auto_digest"] = True
-            config.write_text(json.dumps(payload), encoding="utf-8")
-            plugin_dir = root / "home" / ".gemini" / "config" / "plugins" / "alpha"
-            plugin_dir.mkdir(parents=True)
-
-            with mock.patch.object(MODULE, "spawn_pending_digest") as spawn_digest:
-                code, out, err = self.run_cli(
-                    config,
-                    "session-start",
-                    "--agent=agy",
-                    stdin=json.dumps(
-                        {
-                            "workspacePaths": [str(cwd)],
-                            "conversationId": "conv-1234-5678",
-                        }
-                    ),
-                    cwd=plugin_dir,
-                )
-            self.assertEqual((code, err), (0, ""))
-            parsed = json.loads(out)
-            injected = parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("Alpha resume capsule", injected)
-            self.assertIn("<obsidian-memory-context>", injected)
-            spawn_digest.assert_called_once_with(str(cwd), "conv-1234-5678")
-
-            with mock.patch.object(MODULE, "spawn_pending_digest") as spawn_digest:
-                code, out, err = self.run_cli(
-                    config,
-                    "session-start",
-                    "--agent=agy",
-                    stdin="{}",
-                    cwd=plugin_dir,
-                )
-            self.assertEqual((code, err), (0, ""))
-            global_injected = json.loads(out)["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("Global capsule line", global_injected)
-            self.assertNotIn("Alpha resume capsule", global_injected)
-            spawn_digest.assert_not_called()
-
-            code, out, err = self.run_cli(
-                root / "missing-config.json",
-                "session-start",
-                "--agent=agy",
-                stdin="{}",
-            )
-            self.assertEqual((code, err, json.loads(out)), (0, "", {}))
-
-    def test_agy_stop_hook_emits_stop_decision_and_reason_without_system_message(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            _vault, config, _cwd = self.make_world(root)
-            code, out, err = self.run_cli(config, "stop", "--agent=agy", stdin="{}")
-            self.assertEqual((code, err), (0, ""))
-            self.assertEqual(json.loads(out), {"decision": "stop"})
-
-            payload = json.loads(config.read_text(encoding="utf-8"))
-            payload["auto_commit"] = True
-            config.write_text(json.dumps(payload), encoding="utf-8")
-            status_path = MODULE.stop_status_path(config)
-            MODULE.write_stop_status(
-                status_path,
-                {
-                    "run_id": "prev-1",
-                    "ok": False,
-                    "detail": "index locked",
-                    "reported": False,
-                    "streak": 1,
-                },
-            )
-            fake_worker = mock.Mock()
-            with mock.patch.object(MODULE, "spawn_stop_commit", return_value=fake_worker):
-                code, out, err = self.run_cli(config, "stop", "--agent=agy", stdin="{}")
-            self.assertEqual((code, err), (0, ""))
-            result = json.loads(out)
-            self.assertEqual(result["decision"], "stop")
-            self.assertIn("index locked", result["reason"])
-            self.assertNotIn("systemMessage", result)
-
-    def test_mcp_stdio_server_handles_protocol_and_memory_tools_end_to_end(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            vault, config, cwd = self.make_world(root)
-            plugin_cwd = root / "home" / ".gemini" / "config" / "plugins" / "alpha"
-            plugin_cwd.mkdir(parents=True)
-            env = {**os.environ, "OBSIDIAN_MEMORY_CONFIG": str(config)}
-            proc = subprocess.Popen(
-                [sys.executable, str(SCRIPT), "mcp"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                cwd=plugin_cwd,
-                env=env,
-            )
-            assert proc.stdin and proc.stdout and proc.stderr
-            try:
-                def send(obj: dict) -> dict:
-                    proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
-                    proc.stdin.flush()
-                    line = proc.stdout.readline()
-                    self.assertTrue(line, "MCP server closed stdout unexpectedly")
-                    return json.loads(line.decode("utf-8"))
-
-                init = send(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "initialize",
-                        "params": {"protocolVersion": "2025-03-26"},
-                    }
-                )
-                self.assertEqual(init["result"]["protocolVersion"], "2025-03-26")
-                self.assertIn("tools", init["result"]["capabilities"])
-
-                proc.stdin.write(
-                    b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
-                )
-                proc.stdin.flush()
-
-                ping = send({"jsonrpc": "2.0", "id": 2, "method": "ping"})
-                self.assertEqual(ping["result"], {})
-
-                listed = send({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
-                names = [tool["name"] for tool in listed["result"]["tools"]]
-                self.assertEqual(names, ["memory_recall", "memory_tasks", "memory_capture"])
-
-                recalled = send(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 4,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "memory_recall",
-                            "arguments": {"query": "quartz routing", "cwd": str(cwd)},
-                        },
-                    }
-                )["result"]
-                self.assertNotIn("isError", recalled)
-                self.assertEqual(
-                    recalled["structuredContent"]["results"][0]["path"],
-                    "projects/alpha/decision.md",
-                )
-
-                global_tasks = send(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 5,
-                        "method": "tools/call",
-                        "params": {"name": "memory_tasks", "arguments": {}},
-                    }
-                )["result"]["structuredContent"]
-                self.assertIsNone(global_tasks["project"])
-                self.assertEqual(
-                    [t["path"] for t in global_tasks["tasks"]], ["wiki/tasks.md"]
-                )
-
-                project_tasks = send(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 6,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "memory_tasks",
-                            "arguments": {"cwd": str(cwd)},
-                        },
-                    }
-                )["result"]["structuredContent"]
-                self.assertEqual(project_tasks["project"], "alpha")
-                self.assertEqual(project_tasks["tasks"][0]["text"], "Alpha open")
-
-                captured = send(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 7,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "memory_capture",
-                            "arguments": {
-                                "kind": "task",
-                                "title": "Wire Antigravity verification",
-                                "cwd": str(cwd),
-                            },
-                        },
-                    }
-                )["result"]["structuredContent"]
-                self.assertEqual(
-                    captured,
-                    {"status": "written", "path": "projects/alpha/tasks/TODO.md"},
-                )
-                self.assertIn(
-                    "Wire Antigravity verification",
-                    (vault / "projects" / "alpha" / "tasks" / "TODO.md").read_text(
-                        encoding="utf-8"
-                    ),
-                )
-
-                secret = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2"
-                refused = send(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 8,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "memory_capture",
-                            "arguments": {
-                                "kind": "inbox",
-                                "title": "Token check",
-                                "body": f"never store {secret}",
-                            },
-                        },
-                    }
-                )
-                self.assertEqual(
-                    refused["result"]["structuredContent"],
-                    {"status": "refused", "reason": "secret-github-token"},
-                )
-                self.assertNotIn(secret, json.dumps(refused))
-
-                bad_arg = send(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 9,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "memory_capture",
-                            "arguments": {
-                                "kind": "task",
-                                "title": "Invalid body",
-                                "body": "not allowed",
-                            },
-                        },
-                    }
-                )["result"]
-                self.assertIs(bad_arg["isError"], True)
-
-                unknown_method = send(
-                    {"jsonrpc": "2.0", "id": 10, "method": "resources/list"}
-                )
-                self.assertEqual(unknown_method["error"]["code"], -32601)
-
-                proc.stdin.write(b"{broken\n")
-                proc.stdin.flush()
-                parse_err = json.loads(proc.stdout.readline().decode("utf-8"))
-                self.assertEqual(parse_err["error"]["code"], -32700)
-
-                proc.stdin.close()
-                self.assertEqual(proc.wait(timeout=5), 0)
-                self.assertEqual(proc.stderr.read(), b"")
-            finally:
-                for stream in (proc.stdin, proc.stdout, proc.stderr):
-                    with contextlib.suppress(OSError):
-                        stream.close()
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
-
-    def test_mcp_and_agy_boundaries_hold_across_randomized_inputs(self) -> None:
+    def test_stop_output_and_hook_input_hold_across_randomized_inputs(self) -> None:
         import random
         import string
 
@@ -13309,215 +13021,23 @@ class AntigravityIntegrationTests(unittest.TestCase):
             raw = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 120)))
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                MODULE.session_start_output(raw, "agy")
-            parsed_start = json.loads(out.getvalue())
+                MODULE.stop_output(raw or None)
+            parsed = json.loads(out.getvalue())
             if raw:
+                self.assertEqual(parsed, {"systemMessage": raw}, f"seed={seed} case={case}")
+            else:
+                self.assertEqual(parsed, {}, f"seed={seed} case={case}")
+
+            with mock.patch.object(MODULE.os, "getcwd", return_value="/fallback"):
                 self.assertEqual(
-                    parsed_start["injectSteps"][0]["systemMessage"]["systemMessage"],
-                    raw,
+                    MODULE.hook_directory({"cwd": raw}),
+                    raw if raw.strip() else "/fallback",
                     f"seed={seed} case={case}",
                 )
-            else:
-                self.assertEqual(parsed_start, {}, f"seed={seed} case={case}")
-
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                MODULE.stop_output("agy", raw or None)
-            parsed_stop = json.loads(out.getvalue())
-            self.assertEqual(parsed_stop["decision"], "stop", f"seed={seed}")
-            self.assertNotIn("systemMessage", parsed_stop, f"seed={seed}")
-
-            req = {
-                "jsonrpc": "2.0",
-                "id": case,
-                "method": "tools/call",
-                "params": {
-                    "name": rng.choice(["memory_recall", "memory_tasks", "memory_capture", raw]),
-                    "arguments": {raw[:12] or "unknown_key": raw},
-                },
-            }
-            with mock.patch.dict(
-                os.environ, {"OBSIDIAN_MEMORY_CONFIG": "/nonexistent/config.json"}
-            ):
-                resp = MODULE.mcp_handle_request(req)
-            self.assertIsNotNone(resp, f"seed={seed}")
-            assert resp is not None
-            self.assertEqual(resp["id"], case, f"seed={seed}")
-            self.assertTrue(
-                resp.get("result", {}).get("isError") is True or "error" in resp,
-                f"seed={seed} resp={resp}",
-            )
-
-    def test_agy_digest_parses_transcript_subagents_and_pending_catchup(self) -> None:
-        import sqlite3
-        from urllib.parse import quote
-
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            vault, config, _ = self.make_world(root)
-            workspace = root / "home" / "Work Space" / "alpha"
-            workspace.mkdir(parents=True)
-            agy_home = root / "agy-home"
-            agy_home.mkdir()
-            db_path = agy_home / "conversation_summaries.db"
-            with contextlib.closing(sqlite3.connect(db_path)) as conn:
-                conn.execute(
-                    "CREATE TABLE conversation_summaries ("
-                    "conversation_id text PRIMARY KEY, "
-                    "workspace_uris text NOT NULL, "
-                    "parent_conversation_id text NOT NULL DEFAULT '')"
-                )
-                uri = "file://" + quote(str(workspace))
-                conn.execute(
-                    "INSERT INTO conversation_summaries VALUES (?, ?, '')",
-                    ("aaaa1111-2222-3333-4444-555555555555", json.dumps([uri])),
-                )
-                conn.execute(
-                    "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
-                    (
-                        "bbbb9999-2222-3333-4444-555555555555",
-                        json.dumps([uri]),
-                        "aaaa1111-2222-3333-4444-555555555555",
-                    ),
-                )
-                conn.commit()
-
-            parent_log = (
-                agy_home
-                / "brain"
-                / "aaaa1111-2222-3333-4444-555555555555"
-                / ".system_generated"
-                / "logs"
-                / "transcript.jsonl"
-            )
-            child_log = (
-                agy_home
-                / "brain"
-                / "bbbb9999-2222-3333-4444-555555555555"
-                / ".system_generated"
-                / "logs"
-                / "transcript.jsonl"
-            )
-            parent_log.parent.mkdir(parents=True)
-            child_log.parent.mkdir(parents=True)
-            parent_lines = [
-                {
-                    "step_index": 0,
-                    "source": "USER_EXPLICIT",
-                    "type": "USER_INPUT",
-                    "created_at": "2026-12-11T10:00:00Z",
-                    "content": "<USER_REQUEST>\n wire obsidian into agy \n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>",
-                },
-                {
-                    "step_index": 1,
-                    "source": "MODEL",
-                    "type": "PLANNER_RESPONSE",
-                    "created_at": "2026-12-11T10:01:00Z",
-                    "tool_calls": [
-                        {
-                            "name": "run_command",
-                            "args": {"CommandLine": json.dumps("git status --short")},
-                        },
-                        {
-                            "name": "edit_file",
-                            "args": {"Path": json.dumps(str(workspace / "app.py"))},
-                        },
-                        {
-                            "name": "invoke_subagent",
-                            "args": {"TypeName": json.dumps("research")},
-                        },
-                    ],
-                },
-                {
-                    "step_index": 2,
-                    "source": "USER_EXPLICIT",
-                    "type": "USER_INPUT",
-                    "created_at": "2026-12-11T10:02:00Z",
-                    "content": "<USER_REQUEST>\nverify everything passes\n</USER_REQUEST>",
-                },
-                {
-                    "step_index": 3,
-                    "source": "MODEL",
-                    "type": "PLANNER_RESPONSE",
-                    "created_at": "2026-12-11T10:03:00Z",
-                    "content": "All checks passed cleanly.",
-                },
-            ]
-            child_lines = [
-                {
-                    "step_index": 0,
-                    "source": "USER_EXPLICIT",
-                    "type": "USER_INPUT",
-                    "created_at": "2026-12-11T10:01:30Z",
-                    "content": "subagent prompt",
-                },
-                {
-                    "step_index": 1,
-                    "source": "MODEL",
-                    "type": "PLANNER_RESPONSE",
-                    "created_at": "2026-12-11T10:01:45Z",
-                    "tool_calls": [
-                        {
-                            "name": "read_file",
-                            "args": {"Path": json.dumps(str(workspace / "notes.md"))},
-                        }
-                    ],
-                },
-            ]
-            parent_log.write_text(
-                "\n".join(json.dumps(row) for row in parent_lines) + "\n",
-                encoding="utf-8",
-            )
-            child_log.write_text(
-                "\n".join(json.dumps(row) for row in child_lines) + "\n",
-                encoding="utf-8",
-            )
-            past = time.time() - 3600
-            os.utime(parent_log, (past, past))
-            os.utime(child_log, (past, past))
-
-            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CLI_HOME": str(agy_home)}):
-                recent = MODULE.digest_recent_paths(workspace, 5)
-                self.assertEqual(recent, [parent_log])
-
-                code, out, err = self.run_cli(
-                    config, "digest", f"--cwd={workspace}", "--recent=1"
-                )
-                self.assertEqual((code, err), (0, ""))
-                self.assertIn("agent: agy", out)
-                self.assertIn('project: "alpha"', out)
-                self.assertIn("session: aaaa1111", out)
-                self.assertIn("- Turns: 2", out)
-                self.assertIn("- `git status`: 1", out)
-                self.assertIn("- research: 1", out)
-                self.assertIn("- `app.py`", out)
-                self.assertIn("- `notes.md`", out)
-                self.assertIn("> wire obsidian into agy", out)
-                self.assertIn("> All checks passed cleanly.", out)
-
-                code, out, err = self.run_cli(
-                    config, "digest", "--pending", f"--cwd={workspace}"
-                )
-                self.assertEqual((code, err), (0, ""))
-
-            written = (
-                vault
-                / "projects"
-                / "alpha"
-                / "journal"
-                / "auto"
-                / "2026-12-11-agy-aaaa1111.md"
-            )
-            self.assertTrue(written.is_file())
-            self.assertFalse(
-                (
-                    vault
-                    / "projects"
-                    / "alpha"
-                    / "journal"
-                    / "auto"
-                    / "2026-12-11-agy-bbbb9999.md"
-                ).exists()
+            self.assertEqual(
+                MODULE.hook_session_id({"session_id": raw}),
+                raw or None,
+                f"seed={seed} case={case}",
             )
 
 

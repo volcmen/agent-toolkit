@@ -1,14 +1,13 @@
 # Personal Wiki integration
 
-Keep the Obsidian integration portable across Codex, Claude Code, and Antigravity.
+Keep the Obsidian integration portable across Codex and Claude Code.
 
 - Read `ARCHITECTURE.md` before changing lifecycle, installation, or trust
   boundaries.
 - Use one canonical implementation under `plugins/`.
 - Keep product-specific manifests separate.
 - Keep the Claude Code lifecycle in the mod (`hooks/mod.json`, `register.ts`),
-  the Codex lifecycle in `codex/hooks.json`, and the Antigravity bundle
-  templates in `antigravity/`; never add `hooks/hooks.json`,
+  and the Codex lifecycle in `codex/hooks.json`; never add `hooks/hooks.json`,
   which Claude Code would load beside the mod.
 - Keep memory behavior in the shared CLI; the mod and the Codex hooks decide
   when to call it.

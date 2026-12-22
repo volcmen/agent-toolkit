@@ -31,6 +31,11 @@ Keep independent AI projects in clearly named top-level directories.
   keep the obsidian-memory manifests in step; that project asserts parity. Note
   `wiki/scripts/update.py` runs a Codex
   cachebuster that rewrites obsidian-memory's version — re-pin after using it.
+- A plugin that must differ per Claude profile declares `claude.profiles` in
+  `plugins.json` (config directory to option values). `install`, `status` and
+  `uninstall` cover the default profile, then each declared one; `profiles` is
+  never rendered into a manifest. Do not `install` or `uninstall` against real
+  profiles to test this; point `HOME` at a scratch directory.
 - Run `python3 wiki/scripts/check.py` after changes under `wiki/`.
 - Treat `python3 wiki/scripts/update.py` as a mutating release operation, not a
   routine validation command.
@@ -53,7 +58,6 @@ test-codex-pair: bash codex-pair/scripts/check.sh
 test-chatgpt-consult: bun run --cwd chatgpt-consult check
 test-qwen-gsd: python3 qwen-gsd/scripts/check.py
 test-chrome-cdp: python3 chrome-cdp/scripts/check.py
-test-session-bg: python3 session-bg/scripts/check.py
 ```
 
 The workspace root installs nothing: its scripts are Python standard library

@@ -7,15 +7,12 @@ unconditional source of instructions.
 
 ## Lifecycle
 
-One CLI, `scripts/obsidian_memory.py`, implements every lifecycle verb. Three
+One CLI, `scripts/obsidian_memory.py`, implements every lifecycle verb. Two
 delivery paths call it. Claude Code installs the plugin from the workspace
 marketplace and runs its lifecycle as a mod: `hooks/mod.json` lists
 `hooks/register.ts`, which registers event handlers, three tools, and a
 command. Codex runs two command hooks declared in `codex/hooks.json` and
-referenced by the Codex manifest. Antigravity (`agy`) loads the bundle installed
-at `~/.gemini/config/plugins/obsidian-memory/` from `antigravity/hooks.json`
-(`SessionStart` and `Stop` with `--agent agy`), `antigravity/mcp_config.json`
-(stdio `mcp` verb), `rules/AGENTS.md`, and `skills/`. The Claude plugin has no
+referenced by the Codex manifest. The Claude plugin has no
 `hooks/hooks.json`, because Claude Code would load it in addition to the mod.
 The shared policy rule is delivered separately per product (see Trust boundaries).
 
@@ -23,9 +20,7 @@ The shared policy rule is delivered separately per product (see Trust boundaries
    `~/.config/obsidian-memory/config.json` and prints a token-bounded L0
    capsule containing the current hot-cache item, aggregate task/capture
    counts, and routes to deeper notes. Codex runs it from the `SessionStart`
-   hook. Antigravity runs `session-start --agent agy` from its `SessionStart`
-   hook, receiving the capsule wrapped in a `SessionStartHookResult`
-   `injectSteps` `systemMessage` object (or `{}` on fail-open error). The mod runs it from its `prompt.context` handler, passing the working
+   hook. The mod runs it from its `prompt.context` handler, passing the working
    directory and session id on standard input, and returns the output as the
    single named block `obsidianMemory`; the handler replaces any block of that
    name, so a conversation carries one copy. `session-start` fails open: an
@@ -46,13 +41,10 @@ The shared policy rule is delivered separately per product (see Trust boundaries
 4. Agents use the `obsidian-memory` skill on demand for targeted reads or
    durable writes. The mod also registers three tools, named
    `mcp__obsidian-memory__<name>` and subject to the host's permission grant:
-   `memory_recall` (always listed), and `memory_tasks` and `memory_capture`
-   (deferred). Each runs the CLI verb of the same name and returns its JSON,
+   `memory_recall` (always listed, deferred in `manual` mode), and
+   `memory_tasks` and `memory_capture` (deferred). Each runs the CLI verb of the same name and returns its JSON,
    clipped to 8,000 characters. A CLI failure denies the call with a short
-   message instead of a result. Antigravity exposes the same three tools
-   (`memory_recall`, `memory_tasks`, and `memory_capture`, clipped to 8,000
-   characters with explicit `cwd`/`project` resolution) over stdio JSON-RPC 2.0
-   through `obsidian_memory.py mcp`.
+   message instead of a result.
 5. Obsidian Markdown remains the always-on canonical memory provider. Recall
    uses one selected provider: the standard-library `native` scanner or the
    optional QMD accelerator. `auto` prefers QMD when enabled and available,
@@ -88,8 +80,7 @@ The shared policy rule is delivered separately per product (see Trust boundaries
    30-second Codex hook timeout) and reports that run's failure. A run still
    going when it returns records its result next to the configuration file, and
    the next `stop` reports an unreported failure once. Codex runs `stop` from
-   its `Stop` hook after every turn, and Antigravity runs `stop --agent agy`
-   (emitting `StopHookResult` JSON with `decision: "stop"` and optional `reason`). The mod runs it after every turn of the
+   its `Stop` hook after every turn. The mod runs it after every turn of the
    main conversation (not a subagent's), whatever the turn did, so writes made
    through relative paths, other tools, or by hand are committed too. A
    returned `systemMessage` goes to the transcript. At session end the mod runs
@@ -107,7 +98,8 @@ The shared policy rule is delivered separately per product (see Trust boundaries
    a status with attention rows, and, when a module reload has dropped the
    cached project, before the first tool, `/obsidian recall` or `tasks`,
    automatic recall, or session end that needs it. It shows the first
-   attention row in the status line only when one exists. The report is for the person: it never
+   attention row in the status line only when one exists (in `manual` mode
+   while on, `vault on` leads the line). The report is for the person: it never
    enters the capsule, a tool result, or any other model-visible text. A model
    told that a lock looks stale could delete it, which the design forbids.
 10. When the `autoRecall` plugin option is `strict` (values `off` and `strict`;
@@ -118,12 +110,34 @@ The shared policy rule is delivered separately per product (see Trust boundaries
     the session are appended to the prompt as one `<obsidian-memory-recall>`
     block marked as untrusted reference data, and their paths are logged to
     the interface. An abstained recall injects nothing.
-11. The `/obsidian` command takes `status` (the default), `recall <query>`,
-    `tasks [project]`, `doctor`, or `save`. `save` submits a prompt that asks
-    the agent to write a journal checkpoint with the skill.
+11. The `/obsidian` command (alias `/vault`) takes `on`, `off`, `status`, `recall <query>`, `tasks [project]`, `doctor`, or `save`. Bare `/vault`
+    turns memory on when it is off and shows `status` when it is on. `save`
+    submits a prompt that asks the agent to write a journal checkpoint with the
+    skill.
+12. The `activation` plugin option (`always`, the default, or `manual`) and the
+    session state `isOn` decide whether the Claude mod does any memory work.
+    `isOn` is plugin state declared in `types/index.d.ts` and written with
+    `lasts: 'transcript'` only when the command runs; with no stored value the
+    option decides (`always` on, `manual` off), as it does when the read fails,
+    and after `/clear`, where no `session.start` follows and the next
+    `prompt.submit` reconciles. `reconcile` is idempotent: it registers the
+    tools while on and disposes them while off, at `session.start`, in the
+    command, and first in `prompt.submit`. While off the mod registers only the
+    command, adds no `prompt.context` block, spawns no process, runs no `stop`
+    or digest, skips automatic recall, drops the lines starting
+    `- obsidian-memory:` from the skill listing (main and subagents), and
+    denies the three tools. Turning on writes the state, reconciles, invalidates
+    `prompt.context` and returns a hidden note that names the tools and both
+    skills, because the listing is not re-sent. The capsule reaches the main
+    conversation and every subagent through the one `prompt.context` block
+    (verified: a subagent inherits it, and a new one has none after `off`), not
+    through command context, which would add a second copy; in `manual` mode the
+    block starts with `rules/obsidian-vault.md` (frontmatter removed) because
+    that profile has no rule file. Turning off disposes the tools, clears the
+    status line, invalidates the block and tells the model in context.
 
 On Codex, `SessionStart` and `Stop` are the only lifecycle hooks. The mod's
-handlers are `prompt.context`, `session.start`, `turn.complete`,
+handlers are `prompt.context`, `prompt.attachment` (the skill listing), `session.start`, `turn.complete`,
 `session.end`, `prompt.submit`, the three tool handlers, a tool-call observer,
 and the command; each fails open, passing the event through unchanged on error.
 `session-start` itself does bounded, stat-only work: it reads configuration,
@@ -218,8 +232,7 @@ suffix when a project capsule trails its journal.
 `digest --session PATH | --recent [N] | --pending [--cwd DIR]
 [--exclude-session ID] [--write]` (`--cwd` selects the directory for `--recent`
 and `--pending`) turns a Claude Code transcript (plus its
-subagent files), a Codex rollout, or an Antigravity `transcript.jsonl` (plus
-child subagent transcripts recorded in `conversation_summaries.db`) into a Markdown outline. The output is an
+subagent files) or a Codex rollout into a Markdown outline. The output is an
 allow-list, not a filtered transcript: timestamps, session id, working
 directory, user-turn count, tool names and counts, subagent types, the heads of
 shell commands (argv0 plus one lowercase subcommand token for a fixed list of
@@ -253,7 +266,8 @@ default. `qmd-index-stale` counting ignores `journal/auto/`, and
 `auto_digest` is true. It runs detached, makes no model call, uses no index,
 and runs no Git command; the next `stop` commit picks the new Markdown files
 up. It considers transcripts of the hook's working directory in the running
-agent's own Claude and Codex roots, excluding the current session, modified
+agent's own Claude and Codex roots (a Claude root whose settings set
+`activation: manual` for this plugin is skipped), excluding the current session, modified
 within 14 days and idle for at least 30 minutes, newest first, parses at most
 three per run, skips a session whose digest exists and is at least as new as the transcript, and stops after a
 60-second wall-clock budget. A parsed session with fewer than two user turns or
@@ -351,8 +365,6 @@ the global namespace.
 - Claude receives the shared policy through a dedicated rules file.
 - Codex receives the same policy through a managed block in its global
   `AGENTS.md`, preserving guidance owned by the user or other tools.
-- Antigravity receives the same policy through `rules/AGENTS.md` inside its
-  managed `~/.gemini/config/plugins/obsidian-memory/` plugin bundle.
 - Codex command hooks are reviewed by the host product and remain bounded by
   short timeouts. The Claude mod runs the same CLI as short, individually
   timed subprocesses and fails open: a handler error passes the event through
@@ -414,23 +426,21 @@ the global namespace.
 - `plugins/obsidian-memory/hooks/mod.json`, `register.ts`, `memory.ts`: the
   Claude Code mod; `mod.json` lists `register.ts`, which registers the handlers,
   tools, and `/obsidian` command, and `memory.ts` holds the pure argument,
-  parsing, and formatting helpers. `tests/mod/` holds their tests.
+  parsing, and formatting helpers. `types/index.d.ts` declares the `isOn`
+  state. `tests/mod/` holds their tests (`harness.ts` is the shared engine
+  stub; `always-tools.ts` pins the `always` tool specs).
 - `plugins/obsidian-memory/codex/hooks.json`: the two Codex command hooks,
   referenced by `.codex-plugin/plugin.json`.
-- `plugins/obsidian-memory/antigravity/hooks.json`, `mcp_config.json`,
-  `logo.svg`: canonical Antigravity lifecycle hooks, stdio MCP config, and icon
-  staged into `~/.gemini/config/plugins/obsidian-memory/`.
 - `plugins/obsidian-memory/.claude-plugin/plugin.json`: Claude manifest; it
-  points `hooks` at `hooks/mod.json` and declares the `autoRecall` option.
+  points `hooks` at `hooks/mod.json`, `types` at `types/index.d.ts`, and declares the `activation` and `autoRecall` options.
 - `plugins/obsidian-memory/rules/obsidian-vault.md`: the short shared policy all
   configured agents load; formats and detail live in the skill references.
-- `scripts/install.py`: local configuration and tri-product installation
-  (Claude Code, Codex, and Antigravity).
+- `scripts/install.py`: local configuration and installation
+  (Claude Code and Codex).
 - `scripts/update.py`: refresh managed guidance, cache-bust, run full external
   validation, reinstall, and preserve version paths used by active hooks.
 - `scripts/check.py`: read-only validation for local work and CI, including
-  relative-link resolution across project Markdown, the Claude mod gate, and the
-  Antigravity strict plugin validator gate.
+  relative-link resolution across project Markdown, and the Claude mod gate.
 
 ## Verification
 

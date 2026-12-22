@@ -19,7 +19,6 @@ their own projects and use their product-native installation workflows.
 - [`bun-global-tools`](bun-global-tools/): exact-pinned Bun global CLI tools,
   lifecycle trust policy, and npm-global drift detection.
 - [`chrome-cdp`](chrome-cdp/): safe Spotlight launcher for a headed, dedicated-profile Chrome CDP session.
-- [`session-bg`](session-bg/): per-pane animated ASCII backgrounds for Claude Code / Codex sessions via Tattoy.
 
 Each project owns its implementation, tests, and documentation; plugin projects
 also own their plugin directories. The repository root owns the shared
@@ -73,7 +72,9 @@ plugins.json                            ← edit catalog metadata here
 ├── .agents/plugins/marketplace.json    ← generated Codex marketplace
 ├── wiki/plugins/obsidian-memory/
 │   ├── .claude-plugin/plugin.json      ← generated
-│   └── .codex-plugin/plugin.json       ← generated
+│   ├── .codex-plugin/plugin.json       ← generated
+│   ├── hooks/mod.json, register.ts     ← Claude Code lifecycle (mod)
+│   └── codex/hooks.json                ← Codex command hooks
 ├── codex-pair/plugins/codex-pair/
 │   ├── .claude-plugin/plugin.json      ← generated
 │   └── .codex-plugin/plugin.json       ← generated
@@ -106,16 +107,38 @@ python3 scripts/plugins.py install --force
 python3 scripts/plugins.py status
 ```
 
+Set `codex_delivery: "none"` on a catalog entry to exclude it from the Codex
+marketplace and remove any installed Codex copy during `install`.
+
 When Obsidian memory is locally configured, `install --force` refreshes both
 the live plugin bytes and the shared memory policy used by Claude Code and
-Codex. `status` reports plugin-content health separately from the guidance row;
+Codex. `status`
+reports plugin-content health separately from the guidance row;
 an absent memory configuration is reported as “not configured” and is healthy.
-Start new Claude Code and Codex sessions after installation so they load the
-updated plugin and global guidance.
+Start new Claude Code and Codex sessions after installation so
+they load the updated plugin and global guidance.
 
 `status` compares the installed Claude Code cache with this checkout and reports
 content drift. Release automation may deliberately change a version, but it must
 change the catalog and regenerate every manifest with `scripts/plugins.py sync`.
+
+A plugin can also be installed into another Claude Code profile. Declare it in
+the entry's `claude.profiles` in `plugins.json`: a map from config directory to
+the option values to store, such as `{"~/.claude-personal": {"activation": "manual"}}`.
+`install`, `status` and `uninstall` handle the default profile first (`claude`
+run without `CLAUDE_CONFIG_DIR`), then each declared profile (with it set), for
+the plugins that declare it. `install` stores the values with
+`claude plugin configure`; `status` fails when a stored value differs or the
+copy is stale or disabled. A profile directory that does not exist is skipped.
+`profiles` is not copied into the generated manifests.
+
+Claude Code runs the Obsidian memory lifecycle as a mod and adds the
+`memory_recall`, `memory_tasks`, and `memory_capture` tools (they need a
+permission grant), an `/obsidian` command, a status line that appears only when
+the memory `status` verb reports attention, and an optional `autoRecall` plugin setting that is
+`off` by default, and an `activation` setting (`always` by default; `manual`
+keeps vault memory off until `/vault`). Codex runs two command hooks that need a one-time `/hooks`
+review. See [wiki/README.md](wiki/README.md) for both.
 
 ## Add a plugin
 
@@ -143,7 +166,6 @@ validation commands above.
 ├── chrome-cdp/
 ├── codex-pair/
 ├── qwen-gsd/
-├── session-bg/
 └── wiki/
 ```
 

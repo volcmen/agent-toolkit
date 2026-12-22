@@ -95,6 +95,16 @@ class CatalogValidation(unittest.TestCase):
             with self.assertRaisesRegex(pl.Problem, "claude_delivery"):
                 self.load(payload, Path(tmp))
 
+    def test_codex_delivery_only_accepts_none(self) -> None:
+        payload = catalog()
+        with TemporaryDirectory() as tmp:
+            payload["plugins"][0]["codex_delivery"] = "none"
+            loaded = self.load(payload, Path(tmp))
+            self.assertFalse(pl.delivered_to_codex(loaded["plugins"][0]))
+            payload["plugins"][0]["codex_delivery"] = "typo"
+            with self.assertRaisesRegex(pl.Problem, "codex_delivery"):
+                self.load(payload, Path(tmp))
+
     def test_rejects_duplicate_plugin_names(self) -> None:
         payload = catalog()
         payload["plugins"] = payload["plugins"] + [dict(payload["plugins"][0])]
@@ -206,10 +216,95 @@ class Rendering(unittest.TestCase):
         self.assertEqual(codex["name"], claude["name"])
         self.assertEqual(codex["version"], claude["version"])
 
+    def test_claude_only_plugin_is_absent_from_codex_manifests(self) -> None:
+        payload = catalog()
+        payload["plugins"][0]["codex_delivery"] = "none"
+        self.assertEqual(pl.render_marketplace(payload, "codex")["plugins"], [])
+        self.assertEqual(len(pl.render_marketplace(payload)["plugins"]), 1)
+        manifests = pl.render_plugin_manifests(payload, payload["plugins"][0])
+        self.assertEqual(len(manifests), 1)
+        self.assertTrue(all(".claude-plugin" in str(path) for path in manifests))
+        self.assertNotIn("codex_delivery", json.dumps(list(manifests.values())))
+
+    def test_catalog_check_accepts_different_agent_marketplaces(self) -> None:
+        payload = catalog()
+        payload["plugins"][0]["codex_delivery"] = "none"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            claude, codex = root / "claude.json", root / "codex.json"
+            pl.write_json(claude, pl.render_marketplace(payload, "claude"), False)
+            pl.write_json(codex, pl.render_marketplace(payload, "codex"), False)
+            with (
+                mock.patch.object(pl, "ROOT", root),
+                mock.patch.object(pl, "CLAUDE_MARKETPLACE", claude),
+                mock.patch.object(pl, "CODEX_MARKETPLACE", codex),
+                mock.patch.object(pl, "load_catalog", return_value=payload),
+                mock.patch.object(pl, "check_plugin", return_value=[]),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(pl.cmd_check(argparse.Namespace(fast=True)), 0)
+
     def test_the_marketplace_version_follows_the_catalog(self) -> None:
         entry = catalog()["plugins"][0]
         entry["version"] = "9.9.9"
         self.assertEqual(pl.plugin_version(entry), "9.9.9")
+
+    def test_codex_discovers_existing_mcp_companion(self) -> None:
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            entry = catalog()["plugins"][0]
+            with mock.patch.object(pl, "plugin_dir", return_value=directory):
+                before = pl.render_plugin_manifests(catalog(), entry)
+                self.assertTrue(all("mcpServers" not in p for p in before.values()))
+                (directory / ".mcp.json").write_text('{"mcpServers": {}}')
+                after = pl.render_plugin_manifests(catalog(), entry)
+                self.assertEqual(after[directory / ".codex-plugin/plugin.json"]["mcpServers"], "./.mcp.json")
+                self.assertNotIn("mcpServers", after[directory / ".claude-plugin/plugin.json"])
+
+    def test_claude_loads_an_existing_function_hooks_module(self) -> None:
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            entry = catalog()["plugins"][0]
+            with mock.patch.object(pl, "plugin_dir", return_value=directory):
+                before = pl.render_plugin_manifests(catalog(), entry)
+                self.assertTrue(all("hooks" not in p for p in before.values()))
+                (directory / "hooks").mkdir()
+                (directory / "hooks" / "mod.json").write_text('{"modules": ["./register.tsx"]}')
+                (directory / "types").mkdir()
+                (directory / "types" / "index.d.ts").write_text("export {}\n")
+                after = pl.render_plugin_manifests(catalog(), entry)
+                claude = after[directory / ".claude-plugin/plugin.json"]
+                self.assertEqual((claude["hooks"], claude["types"]), ("./hooks/mod.json", "./types/index.d.ts"))
+                self.assertTrue({"hooks", "types"}.isdisjoint(after[directory / ".codex-plugin/plugin.json"]))
+
+    def test_codex_loads_an_existing_codex_hooks_file(self) -> None:
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            entry = catalog()["plugins"][0]
+            with mock.patch.object(pl, "plugin_dir", return_value=directory):
+                before = pl.render_plugin_manifests(catalog(), entry)
+                self.assertTrue(all("hooks" not in p for p in before.values()))
+                (directory / "codex").mkdir()
+                (directory / "codex" / "hooks.json").write_text('{"hooks": {}}')
+                after = pl.render_plugin_manifests(catalog(), entry)
+                self.assertEqual(after[directory / ".codex-plugin/plugin.json"]["hooks"], "./codex/hooks.json")
+                self.assertNotIn("hooks", after[directory / ".claude-plugin/plugin.json"])
+
+    def test_the_live_obsidian_memory_manifests_split_hooks_by_agent(self) -> None:
+        directory = ROOT / "wiki" / "plugins" / "obsidian-memory"
+        codex = json.loads((directory / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        claude = json.loads((directory / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual((codex["hooks"], claude["hooks"]), ("./codex/hooks.json", "./hooks/mod.json"))
+        self.assertFalse((directory / "hooks" / "hooks.json").exists())
+
+    def test_claude_block_extends_only_the_claude_manifest(self) -> None:
+        entry = {**catalog()["plugins"][0], "claude": {"userConfig": {"pane": {"type": "boolean", "default": True}}}}
+        manifests = pl.render_plugin_manifests(catalog(), entry)
+        codex = next(payload for path, payload in manifests.items() if ".codex-plugin" in str(path))
+        claude = next(payload for path, payload in manifests.items() if ".claude-plugin" in str(path))
+        self.assertEqual(claude["userConfig"], entry["claude"]["userConfig"])
+        self.assertNotIn("userConfig", codex)
+        self.assertNotIn("claude", pl.render_marketplace(catalog())["plugins"][0])
 
     def test_plugin_ids_are_marketplace_scoped(self) -> None:
         self.assertEqual(pl.plugin_id(catalog(), catalog()["plugins"][0]), "demo@ai-workspace")
@@ -227,11 +322,10 @@ class DriftDetection(unittest.TestCase):
     def test_the_live_repo_has_no_drift(self) -> None:
         """The committed manifests must equal what the catalog renders."""
         live = pl.load_catalog()
-        rendered = pl.render_marketplace(live)
-        for path in (pl.CLAUDE_MARKETPLACE, pl.CODEX_MARKETPLACE):
+        for path, agent in ((pl.CLAUDE_MARKETPLACE, "claude"), (pl.CODEX_MARKETPLACE, "codex")):
             self.assertEqual(
                 json.loads(path.read_text(encoding="utf-8")),
-                rendered,
+                pl.render_marketplace(live, agent),
                 f"{path} is stale — run scripts/plugins.py sync",
             )
         for entry in live["plugins"]:
@@ -291,6 +385,20 @@ class PluginValidation(unittest.TestCase):
             with mock.patch.object(pl, "ROOT", Path(tmp)):
                 self.assertTrue(any("no skills/" in problem for problem in pl.check_plugin(entry)))
 
+    def test_claude_mod_beside_an_auto_discovered_hooks_file_is_reported(self) -> None:
+        with TemporaryDirectory() as tmp:
+            entry = self.build(Path(tmp))
+            hooks = Path(tmp) / "project" / "plugins" / "demo" / "hooks"
+            hooks.mkdir()
+            (hooks / "mod.json").write_text('{"modules": ["./register.ts"]}')
+            with mock.patch.object(pl, "ROOT", Path(tmp)):
+                self.assertEqual(pl.check_plugin(entry), [])
+                (hooks / "hooks.json").write_text('{"hooks": {}}')
+                problems = pl.check_plugin(entry)
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn("hooks/mod.json and hooks/hooks.json both exist", problems[0])
+            self.assertIn("codex/hooks.json", problems[0])
+
     def test_a_missing_directory_is_reported_once(self) -> None:
         with TemporaryDirectory() as tmp:
             with mock.patch.object(pl, "ROOT", Path(tmp)):
@@ -304,10 +412,10 @@ class HookTrustMigration(unittest.TestCase):
 
 [hooks.state]
 
-[hooks.state."obsidian-memory@old:hooks/hooks.json:session_start:0:0"]
+[hooks.state."obsidian-memory@old:codex/hooks.json:session_start:0:0"]
 trusted_hash = "sha256:aaa"
 
-[hooks.state."obsidian-memory@old:hooks/hooks.json:stop:0:0"]
+[hooks.state."obsidian-memory@old:codex/hooks.json:stop:0:0"]
 trusted_hash = "sha256:bbb"
 """
 
@@ -319,10 +427,10 @@ trusted_hash = "sha256:bbb"
                 self.assertTrue(pl.migrate_codex_hook_trust("obsidian-memory@old", "obsidian-memory@new"))
             state = tomllib.loads(config.read_text())["hooks"]["state"]
             self.assertEqual(
-                state["obsidian-memory@new:hooks/hooks.json:session_start:0:0"]["trusted_hash"],
+                state["obsidian-memory@new:codex/hooks.json:session_start:0:0"]["trusted_hash"],
                 "sha256:aaa",
             )
-            self.assertIn("obsidian-memory@old:hooks/hooks.json:stop:0:0", state, "old keys stay")
+            self.assertIn("obsidian-memory@old:codex/hooks.json:stop:0:0", state, "old keys stay")
 
     def test_migration_is_idempotent(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -355,6 +463,142 @@ trusted_hash = "sha256:bbb"
                 with self.assertRaisesRegex(pl.Problem, "not valid TOML"):
                     pl.migrate_codex_hook_trust("a@old", "a@new")
             self.assertEqual(config.read_text(), "this is [not valid")
+
+
+class HookFileRelocation(unittest.TestCase):
+    PID = "obsidian-memory@ai-workspace"
+    CONFIG = f"""model = "gpt-5.6-sol"
+
+[hooks.state."{PID}:hooks/hooks.json:session_start:0:0"]
+trusted_hash = "sha256:aaa"
+trusted_content_hash = "sha256:content"
+
+[hooks.state."{PID}:hooks/hooks.json:stop:0:0"]
+trusted_hash = "sha256:bbb"
+trusted_content_hash = "sha256:content"
+
+[hooks.state."other@ai-workspace:hooks/hooks.json:stop:0:0"]
+trusted_hash = "sha256:zzz"
+"""
+
+    def relocate(self, text: str) -> tuple[bool, dict]:
+        with TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.toml"
+            config.write_text(text, encoding="utf-8")
+            with mock.patch.object(pl, "CODEX_CONFIG", config), redirect_stdout(io.StringIO()):
+                carried = pl.relocate_codex_hook_trust(self.PID)
+            return carried, tomllib.loads(config.read_text(encoding="utf-8"))["hooks"]["state"]
+
+    def test_trusted_hashes_move_to_the_codex_hooks_keys_without_the_content_hash(self) -> None:
+        carried, state = self.relocate(self.CONFIG)
+        self.assertTrue(carried)
+        self.assertEqual(state[f"{self.PID}:codex/hooks.json:session_start:0:0"], {"trusted_hash": "sha256:aaa"})
+        self.assertEqual(state[f"{self.PID}:codex/hooks.json:stop:0:0"], {"trusted_hash": "sha256:bbb"})
+        self.assertIn(f"{self.PID}:hooks/hooks.json:stop:0:0", state, "old keys stay")
+
+    def test_other_plugins_keep_their_keys(self) -> None:
+        _, state = self.relocate(self.CONFIG)
+        self.assertNotIn("other@ai-workspace:codex/hooks.json:stop:0:0", state)
+
+    def test_an_existing_new_key_is_never_overwritten_and_nothing_is_rewritten(self) -> None:
+        done = self.CONFIG + (
+            f'\n[hooks.state."{self.PID}:codex/hooks.json:session_start:0:0"]\ntrusted_hash = "sha256:kept"\n'
+            f'\n[hooks.state."{self.PID}:codex/hooks.json:stop:0:0"]\ntrusted_hash = "sha256:kept"\n'
+        )
+        with TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.toml"
+            config.write_text(done, encoding="utf-8")
+            with mock.patch.object(pl, "CODEX_CONFIG", config):
+                self.assertFalse(pl.relocate_codex_hook_trust(self.PID))
+            self.assertEqual(config.read_text(encoding="utf-8"), done)
+            self.assertEqual(list(Path(tmp).glob("*.bak-*")), [])
+
+    def test_relocation_backs_up_the_config_first(self) -> None:
+        with TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.toml"
+            config.write_text(self.CONFIG, encoding="utf-8")
+            with mock.patch.object(pl, "CODEX_CONFIG", config), redirect_stdout(io.StringIO()):
+                pl.relocate_codex_hook_trust(self.PID)
+            (backup,) = Path(tmp).glob("*.bak-*")
+            self.assertEqual(backup.read_text(encoding="utf-8"), self.CONFIG)
+
+    def test_install_relocates_trust_for_a_plugin_declaring_codex_hooks(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "demo"
+            (directory / "codex").mkdir(parents=True)
+            (directory / "codex" / "hooks.json").write_text('{"hooks": {}}')
+            config = root / "config.toml"
+            config.write_text(self.CONFIG.replace(self.PID, "demo@ai-workspace"), encoding="utf-8")
+            with (
+                mock.patch.object(pl, "CODEX_CONFIG", config),
+                mock.patch.object(pl, "plugin_dir", return_value=directory),
+                mock.patch.object(pl, "MEMORY_CONFIG", root / "missing.json"),
+                mock.patch.object(pl, "load_catalog", return_value=catalog()),
+                mock.patch.object(pl.shutil, "which", return_value=None),
+                mock.patch.object(pl, "cmd_status", return_value=0),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(pl.cmd_install(argparse.Namespace(scope="user", force=False)), 0)
+            state = tomllib.loads(config.read_text(encoding="utf-8"))["hooks"]["state"]
+            self.assertIn("demo@ai-workspace:codex/hooks.json:stop:0:0", state)
+
+    def test_install_leaves_trust_alone_for_a_plugin_without_codex_hooks(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "config.toml"
+            config.write_text(self.CONFIG.replace(self.PID, "demo@ai-workspace"), encoding="utf-8")
+            with (
+                mock.patch.object(pl, "CODEX_CONFIG", config),
+                mock.patch.object(pl, "plugin_dir", return_value=root / "demo"),
+                mock.patch.object(pl, "MEMORY_CONFIG", root / "missing.json"),
+                mock.patch.object(pl, "load_catalog", return_value=catalog()),
+                mock.patch.object(pl.shutil, "which", return_value=None),
+                mock.patch.object(pl, "cmd_status", return_value=0),
+                redirect_stdout(io.StringIO()),
+            ):
+                pl.cmd_install(argparse.Namespace(scope="user", force=False))
+            self.assertNotIn("codex/hooks.json", config.read_text(encoding="utf-8"))
+
+
+class CodexHooksQuery(unittest.TestCase):
+    def fake_codex(self, directory: Path, body: str) -> None:
+        script = directory / "codex"
+        script.write_text(f"#!{sys.executable}\nimport json, sys, time\n{body}\n", encoding="utf-8")
+        script.chmod(0o755)
+
+    def query(self, body: str, timeout: float = 5.0):
+        with TemporaryDirectory() as tmp:
+            self.fake_codex(Path(tmp), body)
+            with mock.patch.dict(os.environ, {"PATH": tmp}):
+                return pl.codex_hooks_list(timeout)
+
+    ANSWER = (
+        "for line in sys.stdin:\n"
+        "    message = json.loads(line)\n"
+        "    if message.get('id') == 1:\n"
+        "        print(json.dumps({'id': 1, 'result': {}}), flush=True)\n"
+        "    if message.get('id') == 2:\n"
+        "        hooks = [{'key': 'k', 'pluginId': 'p', 'trustStatus': 'trusted'}]\n"
+        "        print(json.dumps({'id': 2, 'result': {'data': [{'hooks': hooks}]}}), flush=True)\n"
+        "        time.sleep(30)\n"
+    )
+
+    def test_the_hooks_list_answer_is_flattened_even_if_the_server_keeps_running(self) -> None:
+        self.assertEqual(
+            self.query(self.ANSWER),
+            [{"key": "k", "pluginId": "p", "trustStatus": "trusted"}],
+        )
+
+    def test_a_server_that_never_answers_times_out_as_unknown(self) -> None:
+        self.assertIsNone(self.query("time.sleep(30)", timeout=0.5))
+
+    def test_a_server_that_exits_without_answering_is_unknown(self) -> None:
+        self.assertIsNone(self.query("sys.exit(1)"))
+
+    def test_a_missing_binary_is_unknown(self) -> None:
+        with TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"PATH": tmp}):
+            self.assertIsNone(pl.codex_hooks_list(1.0))
 
 
 class StatusParsing(unittest.TestCase):
@@ -431,7 +675,7 @@ class MarketplaceReconnection(unittest.TestCase):
         def completed(stdout=""):
             return mock.Mock(returncode=0, stdout=stdout, stderr="")
 
-        def run(command, allow_failure=False, quiet=False):
+        def run(command, allow_failure=False, quiet=False, env=None, input=None):
             if command[0] == "codex":
                 codex_commands.append(list(command))
             elif command[0] == "claude":
@@ -498,6 +742,14 @@ class MarketplaceReconnection(unittest.TestCase):
         self.assertIn(["codex", "plugin", "add", "codexonly@ai-workspace", "--json"], codex_commands)
         self.assertIn(["claude", "plugin", "install", "demo@ai-workspace", "--scope", "user"], claude_commands)
         self.assertFalse(any("codexonly@ai-workspace" in command for command in claude_commands), claude_commands)
+
+    def test_install_removes_a_claude_only_plugin_from_codex(self) -> None:
+        payload = catalog()
+        payload["plugins"][0]["codex_delivery"] = "none"
+        _, codex_commands, claude_commands = self.exercise_install(force=False, payload=payload)
+        self.assertIn(["codex", "plugin", "remove", "demo@ai-workspace"], codex_commands)
+        self.assertNotIn(["codex", "plugin", "add", "demo@ai-workspace", "--json"], codex_commands)
+        self.assertIn(["claude", "plugin", "install", "demo@ai-workspace", "--scope", "user"], claude_commands)
 
     def test_force_install_orders_codex_reconnection_before_plugin_refresh(self) -> None:
         state, commands, _ = self.exercise_install(force=True)
@@ -620,6 +872,9 @@ class MarketplaceReconnection(unittest.TestCase):
         )
 
 
+NO_HOOKS = object()
+
+
 class WorkspaceProductPostcondition(unittest.TestCase):
     """Status is the fresh two-product authority after every install attempt."""
 
@@ -629,6 +884,8 @@ class WorkspaceProductPostcondition(unittest.TestCase):
         install: bool = False,
         failure: str | None = None,
         delivery: str | None = None,
+        duplicate_link: bool = False,
+        hooks_listing=NO_HOOKS,
         **overrides,
     ):
         with TemporaryDirectory() as tmp:
@@ -652,6 +909,17 @@ class WorkspaceProductPostcondition(unittest.TestCase):
                 elif delivery == "stale":
                     (root / "elsewhere").mkdir()
                     (links / "demo").symlink_to(root / "elsewhere")
+            if duplicate_link:
+                (source / "skills" / "demo").mkdir(parents=True)
+                (home / ".claude" / "skills").mkdir(parents=True)
+                (home / ".claude" / "skills" / "demo").symlink_to(source / "skills" / "demo")
+            if hooks_listing is not NO_HOOKS:
+                for directory in (source, codex_live, claude_live):
+                    (directory / "codex").mkdir()
+                    (directory / "codex" / "hooks.json").write_text(
+                        json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command"}, {"type": "command"}]}]}}),
+                        encoding="utf-8",
+                    )
             source.joinpath("plugin.txt").write_text("SOURCE-BYTES\n", encoding="utf-8")
             codex_live.joinpath("plugin.txt").write_text("SOURCE-BYTES\n", encoding="utf-8")
             claude_live.joinpath("plugin.txt").write_text("SOURCE-BYTES\n", encoding="utf-8")
@@ -760,8 +1028,8 @@ class WorkspaceProductPostcondition(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-            def run(command, allow_failure=False, quiet=False):
-                _ = allow_failure, quiet
+            def run(command, allow_failure=False, quiet=False, env=None, input=None):
+                _ = allow_failure, quiet, env, input
                 if command == ["codex", "plugin", "marketplace", "list"]:
                     return completed(codex_marketplaces())
                 if command == ["codex", "plugin", "list"]:
@@ -819,6 +1087,12 @@ class WorkspaceProductPostcondition(unittest.TestCase):
                 mock.patch.object(pl, "load_catalog", return_value=payload),
                 mock.patch.object(pl.shutil, "which", side_effect=which),
                 mock.patch.object(pl, "run", side_effect=run),
+                mock.patch.object(
+                    pl,
+                    "codex_hooks_list",
+                    side_effect=AssertionError("queried") if hooks_listing is NO_HOOKS else None,
+                    return_value=None if hooks_listing is NO_HOOKS else hooks_listing,
+                ),
                 mock.patch.object(Path, "home", return_value=home),
                 mock.patch.object(
                     pl,
@@ -899,6 +1173,55 @@ class WorkspaceProductPostcondition(unittest.TestCase):
         rc, output, *_ = self.exercise(install=True, delivery="linked", claude_root="")
         self.assertEqual(rc, 0, output)
         self.assertIn("delivered by claude-core", output)
+
+    def test_a_marketplace_plugin_whose_skill_is_also_linked_is_a_duplicate(self) -> None:
+        rc, output, *_ = self.exercise(duplicate_link=True)
+        self.assertEqual(rc, 1, output)
+        self.assertRegex(output, r"demo\s+1\.0\.0\s+ok\s+DUPLICATE")
+        self.assertIn("duplicate delivery:", output)
+        self.assertIn("demo@ai-workspace", output)
+
+    def test_a_marketplace_plugin_without_a_linked_skill_is_not_a_duplicate(self) -> None:
+        rc, output, *_ = self.exercise()
+        self.assertEqual(rc, 0, output)
+        self.assertNotIn("duplicate delivery", output)
+
+    def hook(self, status: str, key: str = "demo@ai-workspace:codex/hooks.json:stop:0:0") -> dict:
+        return {"pluginId": "demo@ai-workspace", "key": key, "trustStatus": status}
+
+    def test_trusted_and_managed_codex_hooks_keep_status_healthy(self) -> None:
+        rc, output, *_ = self.exercise(hooks_listing=[self.hook("trusted"), self.hook("managed", "k2")])
+        self.assertEqual(rc, 0, output)
+        self.assertIn("codex hooks: demo@ai-workspace 2 trusted", output)
+
+    def test_an_untrusted_or_modified_codex_hook_fails_status_and_is_named(self) -> None:
+        for trust in ("untrusted", "modified"):
+            with self.subTest(trust=trust):
+                rc, output, *_ = self.exercise(hooks_listing=[self.hook("trusted"), self.hook(trust, "demo@ai-workspace:codex/hooks.json:stop:0:1")])
+                self.assertEqual(rc, 1, output)
+                self.assertIn(f"demo@ai-workspace:codex/hooks.json:stop:0:1 {trust}", output)
+
+    def test_codex_hooks_that_are_not_loaded_fail_status(self) -> None:
+        for listing in ([], [self.hook("trusted")]):
+            with self.subTest(loaded=len(listing)):
+                rc, output, *_ = self.exercise(hooks_listing=listing)
+                self.assertEqual(rc, 1, output)
+                self.assertIn(f"{len(listing)} of 2 loaded", output)
+
+    def test_hooks_of_other_plugins_are_ignored(self) -> None:
+        stranger = {"pluginId": "other@ai-workspace", "key": "k", "trustStatus": "untrusted"}
+        rc, output, *_ = self.exercise(hooks_listing=[self.hook("trusted"), self.hook("trusted", "k2"), stranger])
+        self.assertEqual(rc, 0, output)
+
+    def test_an_unavailable_hooks_query_is_reported_unknown_without_failing(self) -> None:
+        rc, output, *_ = self.exercise(hooks_listing=None)
+        self.assertEqual(rc, 0, output)
+        self.assertIn("codex hooks: unknown", output)
+
+    def test_status_skips_the_hooks_query_for_plugins_without_codex_hooks(self) -> None:
+        rc, output, *_ = self.exercise()
+        self.assertEqual(rc, 0, output)
+        self.assertNotIn("codex hooks", output)
 
     def test_force_install_uses_real_final_status_after_tolerated_failures(self) -> None:
         cases = (
@@ -1033,6 +1356,15 @@ class WorkspaceGuidanceParity(unittest.TestCase):
             ),
             (
                 {
+                    "configured": True,
+                    "ok": True,
+                    "claude": "current",
+                    "codex": "malformed",
+                },
+                0,
+            ),
+            (
+                {
                     "configured": False,
                     "ok": True,
                     "claude": "not-configured",
@@ -1137,6 +1469,198 @@ class LiveCatalog(unittest.TestCase):
         live = pl.load_catalog()
         for old, new in (live.get("renames") or {}).items():
             self.assertEqual(new, pl.marketplace_name(live), f"{old} renames to something else")
+
+
+class ClaudeProfiles(unittest.TestCase):
+    """The default Claude profile plus the extra ones a plugin declares under claude.profiles."""
+
+    def with_profiles(self, profiles) -> dict:
+        payload = catalog()
+        payload["plugins"][0]["claude"] = {"profiles": profiles}
+        return payload
+
+    def load(self, payload: dict) -> dict:
+        with TemporaryDirectory() as tmp:
+            (Path(tmp) / "plugins.json").write_text(json.dumps(payload), encoding="utf-8")
+            with mock.patch.object(pl, "CATALOG", Path(tmp) / "plugins.json"):
+                return pl.load_catalog()
+
+    def test_profiles_are_validated(self) -> None:
+        self.assertIn(Path("/p"), pl.claude_profiles(self.load(self.with_profiles({"/p": {"activation": "manual"}}))))
+        for bad in ([], {"": {}}, {"/p": []}, {"/p": {"activation": 1}}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(pl.Problem, "claude.profiles"):
+                self.load(self.with_profiles(bad))
+        delivered = self.with_profiles({"/p": {}})
+        delivered["plugins"][0]["claude_delivery"] = "claude-core"
+        with self.assertRaisesRegex(pl.Problem, "claude.profiles"):
+            self.load(delivered)
+
+    def test_profiles_never_reach_a_generated_manifest(self) -> None:
+        entry = self.with_profiles({"/p": {"activation": "manual"}})["plugins"][0]
+        entry["claude"]["userConfig"] = {"activation": {"type": "string"}}
+        for payload in pl.render_plugin_manifests(catalog(), entry).values():
+            self.assertNotIn("profiles", payload)
+        claude = next(p for path, p in pl.render_plugin_manifests(catalog(), entry).items() if ".claude-plugin" in str(path))
+        self.assertIn("activation", claude["userConfig"])
+
+    def test_the_catalog_declares_activation_and_the_personal_profile(self) -> None:
+        live = pl.load_catalog()
+        entry = next(e for e in live["plugins"] if e["name"] == "obsidian-memory")
+        self.assertEqual(entry["claude"]["userConfig"]["activation"]["options"], ["always", "manual"])
+        self.assertEqual(entry["claude"]["profiles"], {"~/.claude-personal": {"activation": "manual"}})
+        self.assertEqual(list(pl.claude_profiles(live)), [Path("~/.claude-personal").expanduser()])
+
+    def test_claude_runs_with_the_profile_environment(self) -> None:
+        with (
+            mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/leaked"}),
+            mock.patch.object(pl, "run") as run,
+        ):
+            pl.claude_run(None, ["claude", "x"])
+            pl.claude_run(Path("/p"), ["claude", "y"], input="{}")
+        self.assertNotIn("CLAUDE_CONFIG_DIR", run.call_args_list[0].kwargs["env"])
+        self.assertEqual(run.call_args_list[1].kwargs["env"]["CLAUDE_CONFIG_DIR"], "/p")
+        self.assertEqual(run.call_args_list[1].kwargs["input"], "{}")
+
+    def exercise(self, *, profile_exists: bool, command: str, configure_rc: int = 0, stored: str = "manual"):
+        with TemporaryDirectory() as tmp:
+            profile = Path(tmp) / ".claude-personal"
+            if profile_exists:
+                profile.mkdir()
+            payload = self.with_profiles({str(profile): {"activation": "manual"}})
+            commands = []
+
+            def run(argv, allow_failure=False, quiet=False, env=None, input=None):
+                commands.append((list(argv), env.get("CLAUDE_CONFIG_DIR") if env else "no-env", input))
+                if argv[2:] == ["configure", "demo@ai-workspace", "--json"]:
+                    shown = {"inputs": {"activation": stored}, "configured": ["activation"]}
+                    return mock.Mock(returncode=0, stdout=json.dumps(shown), stderr="")
+                if argv[2] == "configure":
+                    return mock.Mock(returncode=configure_rc, stdout="", stderr="Failed to save configuration")
+                return mock.Mock(returncode=0, stdout="[]", stderr="")
+
+            output = io.StringIO()
+            with (
+                mock.patch.object(pl, "load_catalog", return_value=payload),
+                mock.patch.object(pl.shutil, "which", return_value="/usr/bin/tool"),
+                mock.patch.object(pl, "run", side_effect=run),
+                mock.patch.object(Path, "home", return_value=Path(tmp) / "home"),
+                redirect_stdout(output),
+            ):
+                if command == "install":
+                    self.healthy = pl.install_claude(payload, argparse.Namespace(scope="user", force=False))
+                else:
+                    pl.cmd_uninstall(argparse.Namespace(scope="user"))
+            return str(profile), commands, output.getvalue()
+
+    def test_install_reaches_the_default_profile_then_the_declared_one_and_sets_its_options(self) -> None:
+        profile, commands, _ = self.exercise(profile_exists=True, command="install")
+        installs = [env for argv, env, _ in commands if argv[:3] == ["claude", "plugin", "install"]]
+        self.assertEqual(installs, [None, profile])
+        configure = [(argv, env, stdin) for argv, env, stdin in commands if argv[3:] == ["demo@ai-workspace", "--values-stdin"]]
+        self.assertEqual(
+            configure,
+            [(["claude", "plugin", "configure", "demo@ai-workspace", "--values-stdin"], profile, '{"activation": "manual"}')],
+        )
+
+    def test_the_declared_profile_stores_its_options_with_the_install_and_confirms_them_last(self) -> None:
+        profile, commands, _ = self.exercise(profile_exists=True, command="install")
+        self.assertTrue(self.healthy)
+        steps = [argv[2] for argv, env, _ in commands if env == profile]
+        install = next(argv for argv, env, _ in commands if env == profile and argv[2] == "install")
+        self.assertIn("--config=activation=manual", install)
+        self.assertNotIn("--config=activation=manual", next(a for a, e, _ in commands if e is None and a[2] == "install"))
+        self.assertLess(steps.index("install"), steps.index("configure"))
+        self.assertEqual(steps[-2:], ["configure", "configure"])  # store, then read back
+        self.assertNotIn("disable", steps)
+
+    def test_options_that_cannot_be_stored_or_read_back_disable_the_plugin_and_fail_install(self) -> None:
+        for kwargs in ({"configure_rc": 1}, {"stored": "always"}):
+            with self.subTest(kwargs=kwargs):
+                profile, commands, output = self.exercise(profile_exists=True, command="install", **kwargs)
+                self.assertFalse(self.healthy)
+                disables = [argv for argv, env, _ in commands if env == profile and argv[2] == "disable"]
+                self.assertEqual(disables, [["claude", "plugin", "disable", "demo@ai-workspace", "--scope", "user"]])
+                self.assertIn("options not stored", output)
+                if "configure_rc" in kwargs:
+                    self.assertIn("Failed to save configuration", output)
+
+    def test_an_interrupted_profile_install_disables_the_plugin_again(self) -> None:
+        with TemporaryDirectory() as tmp:
+            profile = Path(tmp)
+            payload = self.with_profiles({str(profile): {"activation": "manual"}})
+            seen = []
+
+            def run(argv, allow_failure=False, quiet=False, env=None, input=None):
+                seen.append(argv[2])
+                if argv[2] == "install" and env.get("CLAUDE_CONFIG_DIR"):
+                    raise KeyboardInterrupt
+                return mock.Mock(returncode=0, stdout="[]", stderr="")
+
+            with (
+                mock.patch.object(pl.shutil, "which", return_value="/usr/bin/tool"),
+                mock.patch.object(pl, "run", side_effect=run),
+                redirect_stdout(io.StringIO()),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                pl.install_claude(payload, argparse.Namespace(scope="user", force=False))
+        self.assertEqual(seen[-2:], ["install", "disable"])
+
+    def test_cmd_install_returns_nonzero_when_a_profile_cannot_store_its_options(self) -> None:
+        payload = catalog()
+        with (
+            mock.patch.object(pl, "load_catalog", return_value=payload),
+            mock.patch.object(pl, "install_claude", return_value=False),
+            mock.patch.object(pl, "cmd_status", return_value=0),
+            mock.patch.object(pl.shutil, "which", return_value=None),
+            mock.patch.object(pl, "MEMORY_CONFIG", Path("/nonexistent/config.json")),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(pl.cmd_install(argparse.Namespace(scope="user", force=False)), 1)
+
+    def test_a_missing_profile_directory_is_skipped_with_one_line(self) -> None:
+        for command in ("install", "uninstall"):
+            with self.subTest(command=command):
+                profile, commands, output = self.exercise(profile_exists=False, command=command)
+                self.assertEqual(output.count(f"claude profile {profile}: directory missing, skipped"), 1)
+                self.assertNotIn(profile, [env for _, env, _ in commands])
+
+    def test_uninstall_removes_the_plugin_from_the_declared_profile(self) -> None:
+        profile, commands, _ = self.exercise(profile_exists=True, command="uninstall")
+        uninstalls = [env for argv, env, _ in commands if argv[:3] == ["claude", "plugin", "uninstall"]]
+        self.assertEqual(uninstalls, [None, profile])
+
+    def test_status_fails_when_the_stored_option_differs_or_the_copy_is_disabled(self) -> None:
+        with TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "profile"
+            profile.mkdir()
+            source = Path(tmp) / "src"
+            source.mkdir()
+            (source / "a.txt").write_text("x", encoding="utf-8")
+            payload = self.with_profiles({str(profile): {"activation": "manual"}})
+            payload["plugins"][0]["source"] = "./src"
+            declared = pl.claude_profiles(payload)[profile]
+            for stored, enabled, label in (
+                ("manual", True, "ok"),
+                ("always", True, "OPTIONS"),
+                ("manual", False, "DISABLED"),
+            ):
+                with self.subTest(label=label):
+                    def run(argv, allow_failure=False, quiet=False, env=None, input=None):
+                        if argv[2:4] == ["marketplace", "list"]:
+                            out = [{"name": "ai-workspace", "installLocation": str(pl.ROOT)}]
+                        elif argv[2] == "list":
+                            out = [{"id": "demo@ai-workspace", "enabled": enabled, "installPath": str(source)}]
+                        else:
+                            out = {"inputs": {"activation": stored}, "configured": ["activation"]}
+                        return mock.Mock(returncode=0, stdout=json.dumps(out), stderr="")
+
+                    with (
+                        mock.patch.object(pl, "run", side_effect=run),
+                        mock.patch.object(pl, "plugin_dir", return_value=source),
+                    ):
+                        lines, healthy = pl.claude_profile_rows(payload, profile, declared)
+                    self.assertIs(healthy, label == "ok")
+                    self.assertIn(label, lines[-1])
 
 
 if __name__ == "__main__":

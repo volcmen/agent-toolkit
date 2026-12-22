@@ -29,7 +29,7 @@ Use the vault configured in `~/.config/obsidian-memory/config.json`. Resolve `~`
 - Persist resume context: overwrite `projects/<project>/hot.md` for one project,
   else `wiki/hot.md`.
 
-In Claude Code and Antigravity use the `memory_recall`, `memory_tasks`, and `memory_capture`
+In Claude Code use the `memory_recall`, `memory_tasks`, and `memory_capture`
 tools; in Codex, or without them, the CLI verbs `recall --project`, `tasks`,
 and `capture --kind inbox|task`. Only `capture` writes fleeting items; its
 limits and refusals are in vault-layout. Never retry a refused capture reworded.
