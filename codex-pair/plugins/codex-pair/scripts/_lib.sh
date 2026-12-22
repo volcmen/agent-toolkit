@@ -14,8 +14,19 @@ slug() {
     printf '%s-%s' "${b//[^A-Za-z0-9._-]/_}" "$(pwd | shasum | cut -c1-8)"
 }
 
-STATE_DIR="$HOME/.claude/codex-pair/state/$(slug)"
-ensure_state_dir() { mkdir -p "$STATE_DIR"; }
+STATE_ROOT="$HOME/.claude/codex-pair/state"
+STATE_DIR="$STATE_ROOT/$(slug)"
+prune_stale_state() {
+    local dir
+    for dir in "$STATE_ROOT"/*/; do
+        dir="${dir%/}"
+        [ -d "$dir" ] && [ "$dir" != "$STATE_DIR" ] || continue
+        if [ -z "$(find "$dir" -mtime -30 -print -quit)" ]; then
+            rm -rf "$dir"
+        fi
+    done
+}
+ensure_state_dir() { mkdir -p "$STATE_DIR"; prune_stale_state; }
 
 # Turn a branch or explicit topic into one safe path component. Preserve already-safe names
 # so existing `main`/ticket state remains valid. If normalization changes anything, append a

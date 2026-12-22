@@ -370,6 +370,24 @@ fi
 unset FAKE_OUT FAKE_THREAD
 e2e_reset
 
+current_state="$( cd "$PROJECT" && source "$SCRIPTS/_lib.sh" && printf '%s' "$STATE_DIR" )"
+mkdir -p "$TMPHOME/.claude/codex-pair/state/stale-project" "$TMPHOME/.claude/codex-pair/state/recent-project" \
+    "$TMPHOME/.claude/codex-pair/state/starting-project"
+: > "$TMPHOME/.claude/codex-pair/state/stale-project/ask.old.thread"
+: > "$TMPHOME/.claude/codex-pair/state/recent-project/ask.new.thread"
+find "$TMPHOME/.claude/codex-pair/state/stale-project" "$current_state" -exec touch -t 202001010000 {} +
+fk ask -t "$E2E" prune >/dev/null; rc=$?
+if [ "$rc" -eq 0 ] \
+   && [ ! -e "$TMPHOME/.claude/codex-pair/state/stale-project" ] \
+   && [ -f "$TMPHOME/.claude/codex-pair/state/recent-project/ask.new.thread" ] \
+   && [ -d "$TMPHOME/.claude/codex-pair/state/starting-project" ] \
+   && [ -d "$current_state" ]; then
+    ok "e2e prunes project state idle for 30 days and keeps the current project"
+else
+    fail "e2e state pruning: rc=$rc entries=[$(ls "$TMPHOME/.claude/codex-pair/state" | tr '\n' ' ')]"
+fi
+e2e_reset
+
 # 8. Prompt contracts. Each line here is a promise SKILL.md makes to the caller; without an
 #    assertion, editing a template can silently break documented behavior with no error.
 has()   { grep -Eq -- "$3" "$PROMPTS/$2" && ok "contract $1" || fail "contract $1: $2 lacks /$3/"; }
